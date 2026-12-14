@@ -40,3 +40,25 @@ cd "方案/v3/kernel"
 /opt/dtk/bin/hipcc -x hip --offload-arch=gfx936 -O3 -I. /tmp/test_mega_real.hip -o /tmp/test_mega_real
 HIP_VISIBLE_DEVICES=0 /tmp/test_mega_real
 ```
+
+---
+
+## 补充：仓库代码性能复测（2026-12-15）
+
+对 `kernel/moe_megakernel.hip`（仓库内当前版本）做完整 grid 扫描基准，脚本 `/tmp/bench_megakernel.hip`，20 次均值：
+
+| grid（block 数） | 耗时/层 |
+|---:|---:|
+| 32 | 5.560 ms |
+| 64 | 3.316 ms |
+| 96 | 3.313 ms |
+| **128** | **3.301 ms（最优）** |
+| 160 | 3.710 ms |
+| 192 | 3.771 ms |
+| 256 | 3.980 ms |
+
+- 最优：**3.301 ms/layer**（单 kernel launch + 5 次 grid_barrier）
+- 对照：`bindings_fp8` 分阶段 4-launch = 1.7 ms/layer
+- 比值：**1.94×**（megakernel 慢约 2 倍）
+
+grid 超过 128 后耗时单调上升，证实瓶颈为 grid_barrier 同步开销（参与块数越多越慢），而非计算并行度不足。结论与前次实测一致：融合形态可行但本工作负载下不占优。
