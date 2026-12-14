@@ -4,7 +4,7 @@
 
 > 模型：DeepSeek-V4-Flash（43 层 MoE，256 专家，274 GB FP8 权重，MLA 注意力）
 > 硬件：8×BW1000（OAM，gfx936，64 GB HBM2e）+ BW150 异构节点（同架构低算力档）
-> 状态：研究原型（research prototype）；代码与数据来自实测，论文见 `docs/papers/`。
+> 状态：研究原型（research prototype）；代码与数据来自实测。
 
 ## 核心结果
 
