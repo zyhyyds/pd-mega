@@ -45,7 +45,6 @@
 pd-mega/
 ├── README.md              # 本文件
 ├── docs/
-│   ├── papers/            # 论文 v1–v7（Markdown，含 Word 版在 论文迭代/）
 │   ├── reports/           # 实测报告：部署、PD、megakernel、探针、P3 实验
 │   └── references/        # 20 篇英文文献综述 + 21 篇 megakernel 论文速读索引
 ├── src/                   # 调度骨架：config/types/kv_store/megakernel hooks 等
@@ -94,13 +93,11 @@ HIP_VISIBLE_DEVICES=0 /tmp/test_mega_real    # 编译命令见 docs/reports/MEGA
 
 ## 关于 megakernel 的使用说明
 
-本项目**实现了完整的 persistent megakernel**（`kernel/moe_megakernel.hip`，单 kernel 融合 dispatch→GEMM1→GEMM2→combine，5 次设备端 grid_barrier 交接，真实形状数值误差 0.18%），但端到端生成路径实际使用的是 `bindings_fp8.hip` 的**分阶段 4-launch 路径**（1.7 ms/层，快于融合版 3.31 ms/层）。结论：在 decode 单层 1.7 ms 的量级下，启动开销不是瓶颈，栅障串行化开销超过启动收益——这一负面结果有文献支撑（见 `docs/references/` 中 Understanding Megakernels / One Megakernel is Not Enough），并写入论文 §4.5。
+本项目**实现了完整的 persistent megakernel**（`kernel/moe_megakernel.hip`，单 kernel 融合 dispatch→GEMM1→GEMM2→combine，5 次设备端 grid_barrier 交接，真实形状数值误差 0.18%），但端到端生成路径实际使用的是 `bindings_fp8.hip` 的**分阶段 4-launch 路径**（1.7 ms/层，快于融合版 3.31 ms/层）。结论：在 decode 单层 1.7 ms 的量级下，启动开销不是瓶颈，栅障串行化开销超过启动收益——这一负面结果有文献支撑（见 `docs/references/` 中 Understanding Megakernels / One Megakernel is Not Enough），详细分析见 `docs/reports/MEGAKERNEL实现说明_2026-12-14.md`。
 
-## 论文
+## 论文说明
 
-- 最新版本：`docs/papers/v7_DeepSeek_V4-Flash_国产DCU上FP8部署与异构PD分离推理.md`（31 篇参考文献，面向《计算机研究与发展》版式）
-- Word 版：`/home/mega kernel/论文迭代/v7_*.docx`
-- 核心论点：在缺少 FP8/MFMA 硬件的国产加速器上，权重 FP8 常驻 + 软件读时解压 + 访存并行重构可实现高效推理，性能上限由权重读取带宽（约 208 tok/s）而非算力决定。
+论文稿件不在本仓库中，单独维护。核心论点：在缺少 FP8/MFMA 硬件的国产加速器上，权重 FP8 常驻 + 软件读时解压 + 访存并行重构可实现高效推理，性能上限由权重读取带宽（约 208 tok/s）而非算力决定。相关实测证据见 `docs/reports/`。
 
 ## 数据可用性
 
@@ -108,4 +105,4 @@ HIP_VISIBLE_DEVICES=0 /tmp/test_mega_real    # 编译命令见 docs/reports/MEGA
 
 ## License
 
-见 [LICENSE](LICENSE)。学术研究使用请引用本项目的论文。
+见 [LICENSE](LICENSE)。学术研究使用请参考 `docs/reports/` 中的实测报告。
