@@ -1,0 +1,42 @@
+{
+  "cases_total": 24,
+  "coverage": {
+    "levels": [
+      "L0",
+      "L1",
+      "L2"
+    ],
+    "models": [
+      "A_mla",
+      "B_gqa"
+    ],
+    "quants": [
+      "fp8",
+      "int8"
+    ],
+    "distributions": [
+      "extreme_skew",
+      "skew",
+      "uniform"
+    ],
+    "hidden_sizes": [
+      "5120",
+      "7168"
+    ],
+    "expert_counts": [
+      "160",
+      "256"
+    ],
+    "total": [
+      "24"
+    ]
+  },
+  "server_steps": 4,
+  "server_launches": 0,
+  "correctness_pass": true,
+  "resource_violations": [],
+  "rounding_violations": [],
+  "ab_gain": 0.1,
+  "ab_significant": true,
+  "cross_model_verdict": "generalizable"
+}

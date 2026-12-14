@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编译产物
+*.o
+*.so
+*.a
+/tmp/
+build/
+*.elf
+
+# 大文件（模型/日志）
+*.safetensors
+*.bin
+*.pt
+*.log
+nohup.out
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+
+# 注意：论文 PDF/Word、EPS 图、实测 JSON/CSV 均纳入版本控制

@@ -1,0 +1,35 @@
+{
+  "model": "/root/llm-models/ZhipuAI/GLM-4.7-Flash",
+  "dtype": "bf16",
+  "device": "cuda:0",
+  "load_time_s": 47.6,
+  "torch": "2.13.0",
+  "cases": [
+    {
+      "case_id": "p32_n16",
+      "prompt_len": 25,
+      "new_tokens": 16,
+      "ttft_ms": 178.609,
+      "itl_mean_ms": 175.981,
+      "itl_p50_ms": 175.581,
+      "itl_p99_ms": 178.523,
+      "total_ms": 2818.33,
+      "tokens_per_s": 5.68,
+      "peak_vram_gb": 59.96,
+      "output_text": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over"
+    },
+    {
+      "case_id": "p128_n16",
+      "prompt_len": 115,
+      "new_tokens": 16,
+      "ttft_ms": 186.321,
+      "itl_mean_ms": 176.307,
+      "itl_p50_ms": 175.858,
+      "itl_p99_ms": 179.7,
+      "total_ms": 2830.934,
+      "tokens_per_s": 5.65,
+      "peak_vram_gb": 59.99,
+      "output_text": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over"
+    }
+  ]
+}

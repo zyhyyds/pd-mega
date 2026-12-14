@@ -1,0 +1,35 @@
+{
+  "model": "/root/llm-models/ZhipuAI/GLM-4.7-Flash",
+  "dtype": "bf16",
+  "device": "cuda:0",
+  "load_time_s": 43.9,
+  "torch": "2.13.0",
+  "cases": [
+    {
+      "case_id": "p32_n16",
+      "prompt_len": 21,
+      "new_tokens": 16,
+      "ttft_ms": 178.602,
+      "itl_mean_ms": 179.476,
+      "itl_p50_ms": 179.609,
+      "itl_p99_ms": 181.063,
+      "total_ms": 2870.75,
+      "tokens_per_s": 5.57,
+      "peak_vram_gb": 59.95,
+      "output_text": "\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n"
+    },
+    {
+      "case_id": "p128_n16",
+      "prompt_len": 111,
+      "new_tokens": 16,
+      "ttft_ms": 191.904,
+      "itl_mean_ms": 180.224,
+      "itl_p50_ms": 179.674,
+      "itl_p99_ms": 186.042,
+      "total_ms": 2895.257,
+      "tokens_per_s": 5.53,
+      "peak_vram_gb": 59.98,
+      "output_text": "\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n\\\\n"
+    }
+  ]
+}

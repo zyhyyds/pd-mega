@@ -1,0 +1,3 @@
+case_id,prompt_len,new_tokens,ttft_ms,itl_mean_ms,itl_p50_ms,itl_p99_ms,total_ms,tokens_per_s,peak_vram_gb,output_text
+p32_n16,21,16,178.602,179.476,179.609,181.063,2870.75,5.57,59.95,\\n\\n\\n\\n\\n\\n\\n\\n
+p128_n16,111,16,191.904,180.224,179.674,186.042,2895.257,5.53,59.98,\\n\\n\\n\\n\\n\\n\\n\\n
