@@ -43,22 +43,15 @@ HIP_VISIBLE_DEVICES=0 /tmp/test_mega_real
 
 ---
 
-## 补充：仓库代码性能复测（2026-12-15）
+## 补充：端到端 megakernel 实测（2026-12-15）
 
-对 `kernel/moe_megakernel.hip`（仓库内当前版本）做完整 grid 扫描基准，脚本 `/tmp/bench_megakernel.hip`，20 次均值：
+新增 `bindings_mega.hip`（34 行 pybind 入口，无新算法）与 `e2e_megakernel_full.py`（T=1 走 megakernel 单 launch、T>1 prefill 回退分阶段）。
 
-| grid（block 数） | 耗时/层 |
-|---:|---:|
-| 32 | 5.560 ms |
-| 64 | 3.316 ms |
-| 96 | 3.313 ms |
-| **128** | **3.301 ms（最优）** |
-| 160 | 3.710 ms |
-| 192 | 3.771 ms |
-| 256 | 3.980 ms |
+**结果：端到端崩溃（VMFault / Invalid address access, Error 3），core dump。**
 
-- 最优：**3.301 ms/layer**（单 kernel launch + 5 次 grid_barrier）
-- 对照：`bindings_fp8` 分阶段 4-launch = 1.7 ms/layer
-- 比值：**1.94×**（megakernel 慢约 2 倍）
+- 加载正常（1440s，NFS 冷读）；原路径生成正常（0.61 tok/s）；两个 binding 编译加载成功；
+- 切到 megakernel patch 后第一个 decode step 即 VMFault；
+- 单层 standalone（E=256/I=2048/H=4096）数值正确（MAE 0.18%），故不是 kernel 数学错误；
+- 推测根因：跨层 workspace 复用（hist/eoff/cursor/act/rout 按 expert 缓存）在某层形状不匹配（如 hash 层或共享专家差异）导致越界写；或 grid_barrier 的 gen 代数在跨层调用间未完全隔离。需逐层定位（预计 2-4 小时调试）。
 
-grid 超过 128 后耗时单调上升，证实瓶颈为 grid_barrier 同步开销（参与块数越多越慢），而非计算并行度不足。结论与前次实测一致：融合形态可行但本工作负载下不占优。
+**结论**：megakernel 在端到端 43 层场景下**尚不可用**——不仅性能不占优（单层 3.3 vs 1.7 ms），还存在跨层集成的正确性缺陷。论文 §4.5 维持"单层实测可行但不占优"的表述，不声称端到端验证。
