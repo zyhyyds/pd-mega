@@ -4,7 +4,7 @@ import argparse
 from time import perf_counter, sleep
 
 import torch
-from transformers import AutoTokenizer, DynamicCache
+from transformers import DynamicCache
 
 from decode_benchmark import DecodeBenchmark, emit, parse_backends
 import kv_transport as kvt
@@ -59,11 +59,7 @@ def main():
         parser.error(str(error))
 
     checkpoint_id = v4_loader.checkpoint_id(args.model_dir)
-    v4_loader.apply_patches()
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
-    model, _, config = v4_loader.load_model(args.model_dir)
-    v4_loader.wrap_move(model)
-    model.eval()
+    model, tokenizer, config = v4_loader.load_inference(args.model_dir)
     benchmark = DecodeBenchmark(model, backends)
     print("[D] ready", flush=True)
 

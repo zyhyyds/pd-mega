@@ -2,8 +2,6 @@
 
 import argparse
 
-from transformers import AutoTokenizer
-
 from decode_benchmark import DecodeBenchmark, prefill
 import kv_transport as kvt
 import v4_loader
@@ -22,11 +20,7 @@ def main():
         parser.error("invalid port or timeout")
 
     checkpoint_id = v4_loader.checkpoint_id(args.model_dir)
-    v4_loader.apply_patches()
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
-    model, _, _ = v4_loader.load_model(args.model_dir)
-    v4_loader.wrap_move(model)
-    model.eval()
+    model, tokenizer, _ = v4_loader.load_inference(args.model_dir)
     benchmark = DecodeBenchmark(model, {"eager": frozenset()})
     print("[P] ready", flush=True)
     ids = tokenizer(args.prompt, return_tensors="pt").input_ids.to(benchmark.input_device)

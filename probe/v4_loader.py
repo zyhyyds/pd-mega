@@ -11,7 +11,7 @@ from accelerate import init_empty_weights
 from safetensors import safe_open
 import torch
 import torch.nn.functional as _F
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4Experts,
     DeepseekV4RotaryEmbedding,
@@ -272,3 +272,12 @@ def wrap_move(model):
     primary = model.model.embed_tokens.weight.device
     for module in (model.model.norm, model.model.hc_head, model.model.rotary_emb):
         wrap(module, primary)
+
+
+def load_inference(model_dir=MODEL):
+    """Prepare the model and tokenizer used by the V4 inference probes."""
+    apply_patches()
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    model, _, config = load_model(model_dir)
+    wrap_move(model)
+    return model.eval(), tokenizer, config

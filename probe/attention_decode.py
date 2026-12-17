@@ -27,14 +27,13 @@ class AttentionDecode:
         self.layers = set()
         self.compressor_calls = 0
         self.compressor_layers = set()
-        self._original_forward = None
 
     @staticmethod
     def _linear_ready(linear, expected_rows=None, expected_cols=None):
         if not isinstance(linear, torch.nn.Linear) or linear.bias is not None:
             return False
         w = linear.weight
-        if w.dtype != torch.bfloat16 or not w.is_contiguous():
+        if w.ndim != 2 or w.dtype != torch.bfloat16 or not w.is_contiguous():
             return False
         if expected_rows is not None and w.shape[0] != expected_rows:
             return False
@@ -156,31 +155,15 @@ class AttentionDecode:
 
     def _maybe_fused_linear(self, linear, x):
         """Run a bf16 nn.Linear via gemv_bf16 when it is a single-token GEMV."""
-        weight = linear.weight
-        if (
-            linear.bias is not None
-            or not x.is_cuda
-            or x.dtype != torch.bfloat16
-            or weight.dtype != torch.bfloat16
-            or not weight.is_contiguous()
-            or weight.dim() != 2
-        ):
+        if not x.is_cuda or x.dtype != torch.bfloat16 or not x.ndim:
             return None
-        rows, cols = weight.shape
-        if (
-            x.shape[-1] != cols
-            or x.numel() != cols
-            or rows > 65536
-            or cols % 8 != 0
-            or cols > 8192
-        ):
+        if not self._linear_ready(linear):
             return None
-        y = self.extension.gemv_bf16(weight, x.contiguous().reshape(-1), rows, cols, 0)
-        return y.reshape(*x.shape[:-1], rows)
+        rows, cols = linear.weight.shape
+        if x.shape[-1] != cols or x.numel() != cols or rows > 65536:
+            return None
+        return self._linear(linear, x)
 
-    # ------------------------------------------------------------------
-    # Compressor / Indexer decode fast path (T=1)
-    # ------------------------------------------------------------------
     @staticmethod
     def _compressor_cache(module, hidden_states, past_key_values, layer_idx,
                           head_dim, compress_rate, extra_attrs=()):
@@ -231,8 +214,6 @@ class AttentionDecode:
         gate4 = (chunk_gate.contiguous().view(1, 1, rank, -1) + module.position_bias)
         gate4 = gate4.contiguous()
         if overlap:
-            if not hasattr(cache_layer, "update_overlap_state"):
-                raise RuntimeError("overlap compressor requires CSA cache layer")
             prior_kv, prior_gate = cache_layer.update_overlap_state(name, kv4, gate4, head_dim)
             if prior_kv is not None:
                 prior_kv = prior_kv.contiguous()
@@ -269,64 +250,51 @@ class AttentionDecode:
         self.compressor_layers.add(id(module))
         return compressed
 
-    def _hca_decode_forward(self, module, hidden_states, q_residual, position_ids,
-                            past_key_values, layer_idx):
+    def _decode_compressed_kv(self, module, hidden_states, past_key_values, layer_idx, *,
+                              head_dim, compress_rate, overlap, name="compressor", extra_attrs=()):
         cache_layer = self._compressor_cache(
-            module, hidden_states, past_key_values, layer_idx, 512, 128
+            module, hidden_states, past_key_values, layer_idx, head_dim, compress_rate, extra_attrs,
         )
-        if cache_layer is None:
-            return None
-        kv = module.kv_proj(hidden_states)
-        gate = module.gate_proj(hidden_states)
-        if kv.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
-            return None
-        if kv.shape[-1] != 512 or gate.shape[-1] != 512:
+        if cache_layer is None or (overlap and not hasattr(cache_layer, "update_overlap_state")):
             return None
 
-        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
-            "compressor", kv, gate
-        )
+        kv = module.kv_proj(hidden_states)
+        gate = module.gate_proj(hidden_states)
+        channels = 2 * head_dim if overlap else head_dim
+        if kv.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
+            return None
+        if kv.shape[-1] != channels or gate.shape[-1] != channels:
+            return None
+
+        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(name, kv, gate)
         if chunk_kv.shape[1] > 0:
             compressed = self._compress_entry(
-                module, chunk_kv, chunk_gate, cache_layer,
-                first_window_position, overlap=False, name="compressor",
-                hidden_states=hidden_states,
+                module, chunk_kv, chunk_gate, cache_layer, first_window_position,
+                overlap, name, hidden_states,
             )
         else:
-            compressed = chunk_kv.new_zeros((1, 0, 512))
-        compressed = cache_layer.update_compressor_states("compressor", compressed)
-        compressed_kv = compressed.unsqueeze(1)
-        return compressed_kv, None
+            compressed = chunk_kv.new_zeros((1, 0, head_dim))
+        return cache_layer.update_compressor_states(name, compressed)
+
+    def _hca_decode_forward(self, module, hidden_states, q_residual, position_ids,
+                            past_key_values, layer_idx):
+        compressed = self._decode_compressed_kv(
+            module, hidden_states, past_key_values, layer_idx,
+            head_dim=512, compress_rate=128, overlap=False,
+        )
+        if compressed is None:
+            return None
+        return compressed.unsqueeze(1), None
 
     def _csa_decode_forward(self, module, hidden_states, q_residual, position_ids,
                             past_key_values, layer_idx):
-        cache_layer = self._compressor_cache(
-            module, hidden_states, past_key_values, layer_idx, 512, 4,
-            extra_attrs=("indexer",),
+        compressed = self._decode_compressed_kv(
+            module, hidden_states, past_key_values, layer_idx,
+            head_dim=512, compress_rate=4, overlap=True, extra_attrs=("indexer",),
         )
-        if cache_layer is None or not hasattr(cache_layer, "update_overlap_state"):
+        if compressed is None:
             return None
-        kv = module.kv_proj(hidden_states)
-        gate = module.gate_proj(hidden_states)
-        if kv.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
-            return None
-        if kv.shape[-1] != 1024 or gate.shape[-1] != 1024:
-            return None
-
-        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
-            "compressor", kv, gate
-        )
-        if chunk_kv.shape[1] > 0:
-            compressed = self._compress_entry(
-                module, chunk_kv, chunk_gate, cache_layer,
-                first_window_position, overlap=True, name="compressor",
-                hidden_states=hidden_states,
-            )
-        else:
-            compressed = chunk_kv.new_zeros((1, 0, 512))
-        compressed = cache_layer.update_compressor_states("compressor", compressed)
         compressed_kv = compressed.unsqueeze(1)
-
         top_k_indices = module.indexer(
             hidden_states, q_residual, position_ids, past_key_values, layer_idx
         )
@@ -341,41 +309,20 @@ class AttentionDecode:
 
     def _indexer_decode_forward(self, module, hidden_states, q_residual, position_ids,
                                 past_key_values, layer_idx):
-        cache_layer = self._compressor_cache(
-            module, hidden_states, past_key_values, layer_idx, 128, 4,
+        compressed_kv = self._decode_compressed_kv(
+            module, hidden_states, past_key_values, layer_idx,
+            head_dim=128, compress_rate=4, overlap=True, name="indexer",
             extra_attrs=("index_topk", "scorer", "q_b_proj", "rope_layer_type"),
         )
-        if cache_layer is None or not hasattr(cache_layer, "update_overlap_state"):
+        if compressed_kv is None:
             return None
-        kv = module.kv_proj(hidden_states)
-        gate = module.gate_proj(hidden_states)
-        if kv.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
-            return None
-        if kv.shape[-1] != 256 or gate.shape[-1] != 256:
-            return None
-
-        chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights(
-            "indexer", kv, gate
-        )
-        if chunk_kv.shape[1] > 0:
-            compressed = self._compress_entry(
-                module, chunk_kv, chunk_gate, cache_layer,
-                first_window_position, overlap=True, name="indexer",
-                hidden_states=hidden_states,
-            )
-        else:
-            compressed = chunk_kv.new_zeros((1, 0, 128))
-        compressed_kv = cache_layer.update_compressor_states("indexer", compressed)
         compressed_len = compressed_kv.shape[1]
-
-        compress_rate = int(module.compress_rate)
-        if compressed_len <= int(module.index_topk):
-            causal_threshold = (position_ids + 1) // compress_rate
-            entry_idx = torch.arange(
-                compressed_len, device=hidden_states.device, dtype=torch.long
-            ).view(1, 1, -1)
-            invalid = entry_idx >= causal_threshold.unsqueeze(-1)
-            return torch.where(invalid, torch.full_like(entry_idx, -1), entry_idx)
+        causal_threshold = ((position_ids + 1) // int(module.compress_rate)).unsqueeze(-1)
+        entry_indices = torch.arange(compressed_len, device=hidden_states.device).view(1, 1, -1)
+        future_mask = entry_indices >= causal_threshold
+        top_k = int(module.index_topk)
+        if compressed_len <= top_k:
+            return entry_indices.masked_fill(future_mask, -1)
 
         import transformers.models.deepseek_v4.modeling_deepseek_v4 as modeling
         cos_q, sin_q = module.rotary_emb(
@@ -384,14 +331,9 @@ class AttentionDecode:
         q = module.q_b_proj(q_residual).view(1, 1, -1, module.head_dim).transpose(1, 2)
         q = modeling.apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
         index_scores = module.scorer(q, compressed_kv, hidden_states)
-        top_k = min(int(module.index_topk), compressed_len)
-        causal_threshold = (position_ids + 1) // compress_rate
-        entry_indices = torch.arange(compressed_len, device=hidden_states.device)
-        future_mask = entry_indices.view(1, 1, -1) >= causal_threshold.unsqueeze(-1)
         index_scores = index_scores.masked_fill(future_mask, float("-inf"))
         top_k_indices = index_scores.topk(top_k, dim=-1).indices
-        invalid = top_k_indices >= causal_threshold.unsqueeze(-1)
-        return torch.where(invalid, torch.full_like(top_k_indices, -1), top_k_indices)
+        return top_k_indices.masked_fill(top_k_indices >= causal_threshold, -1)
 
     @contextmanager
     def enabled(self):
@@ -400,7 +342,6 @@ class AttentionDecode:
         attention_cls = modeling.DeepseekV4Attention
         original_forward = attention_cls.forward
         original_linear_forward = torch.nn.Linear.forward
-        self._original_forward = original_forward
 
         def fused_attention_forward(self_module, hidden_states, position_embeddings,
                                     position_ids, attention_mask, past_key_values=None, **kwargs):

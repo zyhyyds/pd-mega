@@ -2,8 +2,6 @@
 
 import argparse
 
-from transformers import AutoTokenizer
-
 from decode_benchmark import DecodeBenchmark, parse_backends, prefill
 import v4_loader
 
@@ -22,11 +20,7 @@ def run_local(parser, args, backends):
         backends = parse_backends(backends)
     except ValueError as error:
         parser.error(str(error))
-    v4_loader.apply_patches()
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
-    model, _, _ = v4_loader.load_model(args.model_dir)
-    v4_loader.wrap_move(model)
-    model.eval()
+    model, tokenizer, _ = v4_loader.load_inference(args.model_dir)
     benchmark = DecodeBenchmark(model, backends)
     ids = tokenizer(args.prompt, return_tensors="pt").input_ids.to(benchmark.input_device)
     cache, seed, elapsed = prefill(model, ids, benchmark.synchronize)

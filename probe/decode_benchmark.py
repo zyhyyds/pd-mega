@@ -44,7 +44,8 @@ class DecodeBenchmark:
         layers = model.model.layers
         self.num_layers = len(layers)
         self.input_device = model.model.embed_tokens.weight.device
-        self.devices = {self.input_device, *(next(layer.parameters()).device for layer in layers)}
+        devices = {self.input_device, *(next(layer.parameters()).device for layer in layers)}
+        self.devices = sorted(devices, key=lambda device: (device.type, device.index or 0))
         active = frozenset().union(*backends.values())
         for name, (module, cls, _) in BACKENDS.items():
             if name in active:
@@ -54,6 +55,14 @@ class DecodeBenchmark:
         for device in self.devices:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+
+    @torch.no_grad()
+    def time_call(self, function, *args, **kwargs):
+        self.synchronize()
+        started = perf_counter()
+        result = function(*args, **kwargs)
+        self.synchronize()
+        return result, perf_counter() - started
 
     @torch.no_grad()
     def decode(self, name, cache, seed, steps, *, fixed_steps, capture_logits=False):
@@ -76,15 +85,12 @@ class DecodeBenchmark:
                         compressor_before = wrapper.compressor_calls
                         wrapper.compressor_layers.clear()
                     stack.enter_context(wrapper.enabled())
-            self.synchronize()
-            started = perf_counter()
-            result = self.model.generate(
+            result, elapsed = self.time_call(
+                self.model.generate,
                 input_ids=seed, past_key_values=cache, attention_mask=mask,
                 max_new_tokens=steps, do_sample=False, return_dict_in_generate=True,
                 output_logits=capture_logits, **generation_options,
             )
-            self.synchronize()
-            elapsed = perf_counter() - started
         tokens = result.sequences[0, seed.shape[1]:].tolist()
         if fixed_steps and len(tokens) != steps:
             raise RuntimeError(f"{name}: generated {len(tokens)} of {steps} requested tokens")

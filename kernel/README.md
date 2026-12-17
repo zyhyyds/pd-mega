@@ -1,20 +1,29 @@
 # HIP Kernel 目录
 
-## 端到端生产路径（4-launch）
-1. `moe_kernels.hip` — count / plan / scatter / gemm1+swiglu / gemm2 / combine（基础 6 kernel）
-2. `gemm_opt.hip` — warp-per-output + uint4 向量化优化
-3. `fp8_gemm.hip` — FP8 读时解压（位构造 + 次正规表 + per-col scale 外置）
-4. `bindings_fp8.hip` — pybind11 分阶段绑定（workspace 由 Python 持有）
-5. `v4_attention_gemm.hip` — MLA attention 结合律重排 GEMM 化（已验证，未接入端到端）
+## v2 融合 decode 运行路径
 
-## 实验路径
-- `moe_megakernel.hip` — 真正的 persistent 单 kernel（四阶段融合 + 5 次 grid_barrier），数值正确但性能不及分阶段路径
-- `persistent_probe.hip` — gfx936 persistent kernel 能力探针（215 个 grid barrier 跑通）
-- `mfma_check.hip` — MFMA/dot2/FP8-CVT 硬件能力查证（全部不可用）
-- `baseline_raw.hip` / `test_baseline.py` / `test_kernels_raw.hip` — 正确性基准
+| 文件 | 作用 |
+|---|---|
+| `moe_megakernel.hip` / `bindings_mega.hip` | 单 token MoE megakernel（单次 launch：GEMM1+SwiGLU、GEMM2、combine） |
+| `v4_attention_decode.hip` | 解码注意力融合 kernel（score/mask/sink softmax/output 与共轭 RoPE） |
+| `bf16_gemv.hip` | 单 token BF16 GEMV（attention 投影与 grouped `o_a_proj`） |
+| `v4_compressor_decode.hip` | HCA/CSA/Indexer 单窗口压缩（softmax 聚合 + RMSNorm + RoPE） |
+| `hc_decode.hip` / `bindings_hc.hip` | Hyper-Connection 解码（投影、pre/post/comb、Sinkhorn、collapse） |
+| `bindings_attn.hip` | attention / compressor / GEMV 的 pybind 入口 |
+
+## 历史实验与基线（保留供报告复现）
+
+- `baseline_raw.hip` / `test_baseline.py` / `test_kernels_raw.hip` / `moe_py_wrapper.py` — MoE 正确性基准
+- `moe_kernels.hip` / `gemm_opt.hip` / `fp8_gemm.hip` / `bindings_fp8.hip` — 早期分阶段 FP8 MoE 路径
+- `moe_bindings.hip` / `moe_bindings_hip.hip` / `bindings_v4.hip` — 早期绑定原型
+- `v4_attention.hip` / `v4_attention_gemm.hip` — 早期 MLA attention 对照实现
+- `persistent_probe.hip` — gfx936 persistent kernel / grid barrier 探针
+- `mfma_check.hip` — MFMA / dot2 / FP8-CVT 硬件能力查证
 
 ## 编译约定
+
 ```bash
 /opt/dtk/bin/hipcc -x hip --offload-arch=gfx936 -O3 -I<include_dir> <kernel>.hip -o <out>
 ```
-注意：gfx936 无矩阵单元与 FP8 CVT，所有 GEMM 走标量 FMA + uint4；跨 phase 数组读用 `volatile`；grid barrier 先重置 cnt 后放行 gen。
+
+v2 扩展通过 `probe/hip_extension.py` 按源码哈希缓存编译产物。gfx936 无矩阵单元与 FP8 CVT，所有 GEMM 走标量 FMA + 向量化；跨 phase 数组读用 `volatile`；grid barrier 先重置计数再放行代数。
