@@ -14,7 +14,8 @@
 
 constexpr int COMP_ROPE_DIM = 64;
 constexpr int COMP_ROPE_PAIRS = COMP_ROPE_DIM / 2;  // 32
-constexpr int COMP_MAX_WAVES = 16;
+constexpr int COMP_BLOCK_SIZE = 256;
+constexpr int COMP_MAX_WAVES = COMP_BLOCK_SIZE / 64;
 
 __device__ __forceinline__ float comp_bf2f(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
@@ -76,8 +77,8 @@ __device__ __forceinline__ float comp_slot_kv(
     return comp_bf2f(cur_kv[static_cast<size_t>(s) * kv_row_stride + kv_col_offset + d]);
 }
 
-// Grid = 1, block = head_dim (128 or 512, multiple of 64), one thread per dim.
-__global__ void compress_window_kernel(
+// One block processes the full head, with each thread covering one or two dimensions.
+__global__ __launch_bounds__(COMP_BLOCK_SIZE) void compress_window_kernel(
     const uint16_t* __restrict__ cur_kv,   // chunk view, bf16
     int kv_row_stride, int kv_col_offset,
     const void* __restrict__ cur_gate,     // chunk view (bias already added)
@@ -99,9 +100,8 @@ __global__ void compress_window_kernel(
     const int wave = tid / 64;
     const int nwaves = blockDim.x / 64;
     const int slots = overlap ? 2 * rank : rank;
-    const int d = tid;  // blockDim.x == head_dim
 
-    if (d < head_dim) {
+    for (int d = tid; d < head_dim; d += blockDim.x) {
         float mx = -1.0e30f;
         for (int slot = 0; slot < slots; ++slot) {
             if (!comp_slot_valid(slot, rank, overlap, prior_kv, prior_gate)) continue;

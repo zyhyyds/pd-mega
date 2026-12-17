@@ -34,7 +34,13 @@ HIP_VISIBLE_DEVICES=0 python3 -u probe/bench_moe_decode.py --model-dir "$MODEL_D
 | 5 轮，每轮每后端 20 次，延迟中位数 | 5.915 ms | 2.493 ms |
 | 相对 FP32 最大平均绝对误差 | 0.477% | 0.000129% |
 
-此样本测得 **2.37×**，只包含路由专家计算。完整生成吞吐还需要计入其他层、注意力、HC 和跨设备通信。
+此样本测得 **2.37×**，只包含路由专家计算。完整生成吞吐还需要计入其他层、注意力、HC 和跨设备通信。首次编译 MoE 扩展约 45 秒，同一缓存目录的第二次加载约 0.08 秒。
+
+压缩 kernel 的尺寸和 BF16 数值回归也可在单卡执行。覆盖 512 维 HCA、512 维 CSA 和 128 维索引器。
+
+```bash
+HIP_VISIBLE_DEVICES=0 python3 -m unittest tests.test_v2_fusion
+```
 
 ### 完整模型与 PD 两节点
 

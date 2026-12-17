@@ -199,8 +199,8 @@ torch::Tensor compress_window(
     auto out = torch::empty({1, 1, head_dim}, cur_kv.options());
     const c10::DeviceGuard guard(cur_kv.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    hipLaunchKernelGGL(compress_window_kernel, dim3(1), dim3(static_cast<unsigned>(head_dim)),
-        0, stream,
+    const unsigned threads = head_dim < COMP_BLOCK_SIZE ? head_dim : COMP_BLOCK_SIZE;
+    hipLaunchKernelGGL(compress_window_kernel, dim3(1), dim3(threads), 0, stream,
         reinterpret_cast<const uint16_t*>(cur_kv.data_ptr()),
         static_cast<int>(kv_row_stride), static_cast<int>(kv_col_offset),
         cur_gate.data_ptr(), cur_gate.scalar_type() == torch::kFloat32 ? 1 : 0,
