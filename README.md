@@ -1,108 +1,68 @@
 # pd-mega
 
-**面向国产 DCU（gfx936）的大模型推理系统优化：FP8 全 GPU 部署、跨节点 PD 分离、异构角色匹配与 Megakernel 推理优化。**
+面向 gfx936 DCU 的 DeepSeek-V4-Flash 推理研究原型，包含 FP8 权重加载、跨节点 Prefill/Decode（PD）和单 token 融合解码。
 
-> 模型：DeepSeek-V4-Flash（43 层 MoE，256 专家，274 GB FP8 权重，MLA 注意力）
-> 硬件：8×BW1000（OAM，gfx936，64 GB HBM2e）+ BW150 异构节点（同架构低算力档）
-> 状态：研究原型（research prototype）；代码与数据来自实测。
+## v2 运行路径
 
-## 核心结果
+- **权重加载**按 safetensors 索引逐层填充张量。路由专家保留 FP8，独立输出头、输出端 Hyper-Connection 参数及各层 RoPE 都按模型配置加载。
+- **PD 分离**通过 TCP 传输滑窗 KV、压缩器与索引器的状态。Decode 节点按配置直接构建缓存并恢复原始序列位置。
+- **融合解码**支持 MoE Megakernel、Attention 和 Hyper-Connection（HC）单独或组合启用。MoE 路径在一个 HIP kernel 内完成单 token 的两段投影和路由加权。JIT 编译产物保存在 PyTorch 扩展缓存，可通过 `TORCH_EXTENSIONS_DIR` 指定目录。
 
-| 项目 | 基线 | 优化后 | 提升 |
-|---|---:|---:|---:|
-| FP8 全 GPU 部署 | BF16 反量化 529.6 GB（放不下） | 274 GB FP8 常驻，82 s 加载 | 可行 |
-| 跨节点 PD 分离 | 同构 decode 1.69 tok/s | **异构（P=BW1000/D=BW150）2.54 tok/s** | **+50%** |
-| MoE 单层（真实权重 decode） | 6.4 ms | 1.7 ms | **3.8×** |
-| MLA attention 单层 | 0.325 ms | 0.087 ms | **3.7×** |
-| **端到端贪心解码** | 0.51 tok/s | **11.45 tok/s** | **22×** |
-| Persistent megakernel（单 kernel 融合） | 分阶段 1.7 ms | 3.31 ms（数值正确，融合不占优） | 负面结果 |
+## 从小到大验证
 
-## 架构
+运行命令均以仓库根目录为起点。CPU 回归使用 PyTorch、Transformers 5.20、Accelerate 和 safetensors，无需下载模型。GPU 实验还需要 gfx936、DTK（含 hipcc）、HIP 构建的 PyTorch 和本地 DeepSeek-V4-Flash-FP8-Channel checkpoint。
 
-```
-┌─────────────────────────────────────────────────┐
-│ 算子层  MoE FP8 读时解压 GEMM / MLA attention GEMM │
-│         persistent megakernel（已验证，见下）        │
-├─────────────────────────────────────────────────┤
-│ 系统层  PD 分离：P=BW1000 → 字段级 KV/TCP → D=BW150 │
-│         按阶段瓶颈匹配硬件角色                       │
-├─────────────────────────────────────────────────┤
-│ 部署层  43 层 FP8 全 GPU 驻留 / HIP context 预热      │
-│         逐 shard 加载 / 权重逐键对齐                 │
-└─────────────────────────────────────────────────┘
-```
-
-### gfx936 平台约束（决定了软件路线）
-
-- **MFMA 矩阵单元不可用**（target feature `mai-insts` 缺失），dot2 指令实测 13.8 TFLOPS 低于标量 FMA 55.3 TFLOPS
-- **FP8 硬件转换指令不可用** → E4M3 软件位构造解压 + 次正规精确查表
-- 节点间仅管理网 TCP，无 RDMA → KV 字段级序列化，传输开销 <1%
-- HIP 新设备上下文惰性初始化 → 小张量预热规避（伪装成 OOM/invalid ordinal 的缺陷）
-
-## 目录结构
-
-```
-pd-mega/
-├── README.md              # 本文件
-├── docs/
-│   ├── reports/           # 实测报告：部署、PD、megakernel、探针、P3 实验
-│   └── references/        # 20 篇英文文献综述 + 21 篇 megakernel 论文速读索引
-├── src/                   # 调度骨架：config/types/kv_store/megakernel hooks 等
-├── kernel/                # HIP kernel 与 bindings
-│   ├── moe_kernels.hip        # 6 个基础 MoE kernel（count/plan/scatter/gemm1/gemm2/combine）
-│   ├── gemm_opt.hip           # warp-per-output + uint4 优化版 GEMM
-│   ├── fp8_gemm.hip           # FP8 读时解压 GEMM（位构造 + 次正规表）
-│   ├── moe_megakernel.hip     # persistent 单 kernel 四阶段融合 + grid_barrier
-│   ├── v4_attention_gemm.hip  # MLA attention GEMM 化（结合律重排）
-│   ├── bindings_fp8.hip       # FP8 分阶段 bindings（端到端路径）
-│   └── persistent_probe.hip   # gfx936 persistent kernel 能力探针
-├── probe/                 # 部署与端到端脚本（load_v4_fp8_allgpu / pd_node / e2e_mix 等）
-├── tests/                 # 正确性与消融测试
-├── results/               # 实测 CSV/JSON 数据
-└── figures/               # 论文配图（PNG + EPS 可编辑源）
-```
-
-## 复现
-
-### 环境
-
-- 硬件：8×BW1000 或兼容 gfx936 的 DCU（DTK 26.10，hipcc）
-- 软件：torch 2.11/2.13（HIP 构建）、transformers 5.16–5.20、safetensors
-- 模型：DeepSeek-V4-Flash FP8-Channel（本地路径见脚本参数）
-
-### 关键命令
+### CPU 正确性
 
 ```bash
-# 1) 环境探针（persistent kernel 能力验证）
-/opt/dtk/bin/hipcc -x hip --offload-arch=gfx936 -O3 kernel/persistent_probe.hip -o /tmp/probe
-HIP_VISIBLE_DEVICES=0 /tmp/probe
-
-# 2) FP8 全 GPU 部署 + 生成
-HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 probe/load_v4_fp8_allgpu.py
-
-# 3) PD 分离（两端分别执行）
-HIP_VISIBLE_DEVICES=0,...,7 python3 probe/pd_node_p.py --port 9100 --prompt "..."
-python3 probe/pd_node_d.py --peer-host <P_IP> --port 9100 --new-tokens 16
-
-# 4) Megakernel 端到端混合推理（transformers + FP8 experts patch）
-HIP_VISIBLE_DEVICES=0,...,7 python3 probe/e2e_megakernel_mix.py
-
-# 5) 单 kernel megakernel 正确性/性能（standalone）
-HIP_VISIBLE_DEVICES=0 /tmp/test_mega_real    # 编译命令见 docs/reports/MEGAKERNEL实现说明
+OMP_NUM_THREADS=1 python3 -m unittest tests.test_v2_runtime
 ```
 
-## 关于 megakernel 的使用说明
+三层微型 V4 模型覆盖滑窗、CSA 和 HCA。回归测试通过本地套接字交接缓存，对比首步 logits、跨压缩窗口的 5 个续写 token 和生成结束时的缓存状态。
 
-本项目**实现了完整的 persistent megakernel**（`kernel/moe_megakernel.hip`，单 kernel 融合 dispatch→GEMM1→GEMM2→combine，5 次设备端 grid_barrier 交接，真实形状数值误差 0.18%），但端到端生成路径实际使用的是 `bindings_fp8.hip` 的**分阶段 4-launch 路径**（1.7 ms/层，快于融合版 3.31 ms/层）。结论：在 decode 单层 1.7 ms 的量级下，启动开销不是瓶颈，栅障串行化开销超过启动收益——这一负面结果有文献支撑（见 `docs/references/` 中 Understanding Megakernels / One Megakernel is Not Enough），详细分析见 `docs/reports/MEGAKERNEL实现说明_2026-12-14.md`。
+### 单卡性能
 
-## 论文说明
+```bash
+export MODEL_DIR=/path/to/DeepSeek-V4-Flash-FP8-Channel
+HIP_VISIBLE_DEVICES=0 python3 -u probe/bench_moe_decode.py --model-dir "$MODEL_DIR"
+```
 
-论文稿件不在本仓库中，单独维护。核心论点：在缺少 FP8/MFMA 硬件的国产加速器上，权重 FP8 常驻 + 软件读时解压 + 访存并行重构可实现高效推理，性能上限由权重读取带宽（约 208 tok/s）而非算力决定。相关实测证据见 `docs/reports/`。
+默认从第 10 层读取两个互不重叠的专家集合，共 12 个专家、约 288 MiB。每个输入只路由给 6 个专家。交替测量 eager 和 Megakernel，检查 FP32 参考输出并报告延迟中位数、读取量和峰值分配显存。
 
-## 数据可用性
+| BW1000 单卡，真实权重，单 token 单层 MoE | eager | Megakernel |
+| --- | ---: | ---: |
+| 5 轮，每轮每后端 20 次，延迟中位数 | 5.915 ms | 2.493 ms |
+| 相对 FP32 最大平均绝对误差 | 0.477% | 0.000129% |
 
-`results/` 含实测 CSV/JSON；`docs/reports/` 含完整测试报告（含失败尝试与根因分析）。模型权重与外部数据集不在本仓库中。
+此样本测得 **2.37×**，只包含路由专家计算。完整生成吞吐还需要计入其他层、注意力、HC 和跨设备通信。
 
-## License
+### 完整模型与 PD 两节点
 
-见 [LICENSE](LICENSE)。学术研究使用请参考 `docs/reports/` 中的实测报告。
+```bash
+export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python3 -u probe/bench_local_decode.py --model-dir "$MODEL_DIR" \
+  --backends eager,megakernel,attn,hc,megakernel+attn+hc \
+  --new-tokens 16 --rounds 5
+
+# P 节点
+python3 -u probe/pd_node_p.py --model-dir "$MODEL_DIR" --host "$P_IP" --port 9100
+# D 节点
+python3 -u probe/pd_node_d.py --model-dir "$MODEL_DIR" --peer-host "$P_IP" --port 9100 \
+  --backends eager,megakernel+attn+hc --new-tokens 16 --rounds 5
+```
+
+PD 节点使用同一分支、同一 checkpoint 配置和索引，通过实验内网通信。v2 的缓存传输协议为 `KVX2`，需要两端同时升级。跨节点日志分别记录 prefill、传输、缓存恢复和 decode。对比测试固定生成长度，预热阶段报告首步 logits 差异，计时阶段报告实际融合调用次数和 token 一致性。
+
+[历史实验报告](docs/reports/)和[测量数据](results/)保留了不同版本的基线与实验条件。权重加载和 KV 交接路径在 v2 中已有变更，当前分支的完整模型吞吐有待重测。
+
+## 仓库目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `kernel/` | HIP kernel、PyTorch bindings 及底层实验 |
+| `probe/` | 模型加载、PD 流程和性能测试入口 |
+| `src/` | 调度和 KV 管理原型 |
+| `tests/` | 正确性与回归验证 |
+| `docs/`、`results/`、`figures/` | 实验报告、数据和图表 |
+
+许可见 [LICENSE](LICENSE)。

@@ -1,220 +1,131 @@
-// moe_megakernel.hip — 真正的 persistent megakernel：单 kernel 内完成一层 MoE 的全部 phase
-// 基于 persistent_probe.hip 已验证的 grid_barrier 范式（先重置 cnt → fence → 放行 gen）
-// phase 0: dispatch (count/plan/scatter)
-// phase 1: GEMM1 + SwiGLU（FP8 读时解压 + per-col scale 外置）
-// phase 2: GEMM2
-// phase 3: combine → 输出
-// 全程单 kernel launch，phase 间用设备端 grid_barrier 交接
-//
-// 编译: /opt/dtk/bin/hipcc -x hip --offload-arch=gfx936 -O3 -o test_mega test_megakernel.hip
-
-#include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
-#include <cstdio>
-#include <cstdlib>
-#include <cmath>
-#include <cstring>
-#include <algorithm>
+#include <hip/hip_runtime.h>
+#include <stdint.h>
 
-#define CK(x) do { hipError_t e_=(x); if(e_!=hipSuccess){ \
-  printf("HIP ERR %s@%d: %s\n",#x,__LINE__,hipGetErrorString(e_)); exit(1);} } while(0)
+constexpr int WAVE_SIZE = 64;
+constexpr int DECODE_BLOCK_SIZE = 256;
+constexpr int MAX_HIDDEN_SIZE = 4096;
 
-typedef __hip_bfloat16 bf16;
-__device__ __forceinline__ float bf2f(uint16_t v) {
-    return __uint_as_float((uint32_t)v << 16);
+__device__ __forceinline__ float bf16_to_float(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
-__device__ __forceinline__ float warp_reduce_sum(float v) {
+
+__device__ __forceinline__ float decode_e4m3(uint8_t bits) {
+    const unsigned magnitude = bits & 0x7fu;
+    const unsigned exponent = magnitude >> 3;
+    const unsigned mantissa = magnitude & 7u;
+    const unsigned sign = static_cast<unsigned>(bits & 0x80u) << 24;
+    if (exponent == 0) {
+        const float value = static_cast<float>(mantissa) * (1.0f / 512.0f);
+        return sign ? -value : value;
+    }
+    if (magnitude == 0x7f) {
+        return __uint_as_float(0x7fc00000u | sign);
+    }
+    return __uint_as_float(sign | ((exponent + 120u) << 23) | (mantissa << 20));
+}
+
+__device__ __forceinline__ float sum_wave(float value) {
     #pragma unroll
-    for (int off = 32; off >= 1; off >>= 1)
-        v += __shfl_xor(v, off, 64);
-    return v;
-}
-
-// E4M3 → f32：正规位构造；次正规用 256 项 bf16 表
-__device__ __forceinline__ float fp8_dec(unsigned char b, const uint16_t* subtbl) {
-    uint32_t sign = (uint32_t)(b & 0x80u) << 24;
-    uint32_t em = b & 0x7Fu;
-    uint32_t e4 = em >> 3, m4 = em & 7u;
-    if (e4 == 0) {
-        float v = bf2f(subtbl[m4]);
-        return sign ? -v : v;
+    for (int offset = WAVE_SIZE / 2; offset > 0; offset /= 2) {
+        value += __shfl_xor(value, offset, WAVE_SIZE);
     }
-    return __uint_as_float(sign | ((e4 + 120u) << 23) | (m4 << 20));
+    return value;
 }
 
-// ---------- grid barrier（persistent_probe.hip 已验证范式） ----------
-__device__ __forceinline__ void grid_barrier(unsigned* cnt, unsigned* gen,
-                                              unsigned* s_gen, unsigned expected) {
-    __syncthreads();
+// Every block in this grid must be able to reside on the device at once.
+__device__ __forceinline__ void decode_grid_barrier(
+    unsigned* arrivals, unsigned* generation, unsigned phase) {
     __threadfence();
-    unsigned entry = *s_gen;
+    __syncthreads();
     if (threadIdx.x == 0) {
-        unsigned g = atomicAdd(cnt, 1u);
-        if (g == expected - 1) {
-            *cnt = 0;                 // 先重置计数
-            __threadfence();
-            *gen = entry + 1;         // 后放行
+        if (atomicAdd(arrivals, 1u) == gridDim.x - 1) {
+            atomicExch(arrivals, 0u);
+            __atomic_store_n(generation, phase, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(generation, __ATOMIC_ACQUIRE) < phase) {}
         }
     }
-    if (threadIdx.x == 0) {
-        while (*gen < entry + 1) { __threadfence(); }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) *s_gen = *gen;
     __syncthreads();
 }
 
-// ============================================================================
-// persistent megakernel：单 block 组完成一层 MoE 的所有 phase
-// grid = (nblk)，block = 256（4 warp × 64 lane）
-// ============================================================================
+// Single-token MoE. Each route already names its expert, so no sorting or
+// dispatch histogram is needed. The two barriers publish Act and Routed.
 __global__ void moe_megakernel(
-    const uint16_t* __restrict__ X,          // [T,H] bf16
-    const int*      __restrict__ eidx,       // [T,K] int32（全局 expert 编号）
-    const float*    __restrict__ topk_w,     // [T,K] f32
-    const unsigned char* __restrict__ W12,   // [E,2I,H] fp8
-    const float*    __restrict__ scale12,    // [E,2I] f32
-    const unsigned char* __restrict__ Wout,  // [E,H,I] fp8
-    const float*    __restrict__ scale_wout, // [E,H] f32
-    const uint16_t* __restrict__ subtbl,     // [256] E4M3→bf16 表
-    uint16_t*       __restrict__ Out,        // [T,H] bf16
-    // workspace（全局，跨 phase 复用）
-    int* hist, int* eoff, int* cursor,
-    int* sorted_tok, float* route_ws, int* inv_pos,
-    float* act, float* rout,
-    unsigned* bcnt, unsigned* bgen,          // grid barrier
-    int E, int R, int H, int I, int K, int T)
-{
-    __shared__ unsigned s_gen;
-    __shared__ __attribute__((aligned(16))) uint16_t sxr[4096];   // x 行缓存
-    if (threadIdx.x == 0) s_gen = 0;
+    const uint16_t* input, const int* experts, const float* route_weights,
+    const uint8_t* gate_up, const float* gate_up_scale,
+    const uint8_t* down, const float* down_scale,
+    uint16_t* output, float* act, float* routed,
+    unsigned* arrivals, unsigned* generation,
+    int expert_count, int routes, int hidden, int intermediate, float limit) {
+    __shared__ uint16_t input_row[MAX_HIDDEN_SIZE];
+    const int lane = threadIdx.x % WAVE_SIZE;
+    const int waves_per_block = blockDim.x / WAVE_SIZE;
+    const int wave = blockIdx.x * waves_per_block + threadIdx.x / WAVE_SIZE;
+    const int waves = gridDim.x * waves_per_block;
+
+    for (int k = threadIdx.x; k < hidden; k += blockDim.x) {
+        input_row[k] = input[k];
+    }
     __syncthreads();
 
-    int tid   = threadIdx.x;
-    int lane  = tid % 64;
-    int warp  = tid / 64;
-    int gtid  = blockIdx.x * blockDim.x + tid;   // 全局线程号
-    int nthr  = gridDim.x * blockDim.x;
-    int nwarps = gridDim.x * 4;
-    int nblk  = gridDim.x;
-
-    // ===== phase 0a: hist 清零 =====
-    if (gtid == 0) {
-        for (int e = 0; e < E; ++e) hist[e] = 0;
-    }
-    grid_barrier(bcnt, bgen, &s_gen, nblk);
-
-    // ===== phase 0b: count（atomicAdd） =====
-    for (int r = gtid; r < R; r += nthr)
-        atomicAdd(&hist[eidx[r]], 1);
-    grid_barrier(bcnt, bgen, &s_gen, nblk);
-
-    // ===== phase 0c: plan（单线程前缀和 + cursor 清零） =====
-    if (gtid == 0) {
-        int acc = 0;
-        for (int e = 0; e < E; ++e) {
-            eoff[e] = acc;
-            cursor[e] = 0;
-            acc += hist[e];
+    for (int i = wave; i < routes * intermediate; i += waves) {
+        const int route = i / intermediate;
+        const int column = i % intermediate;
+        const int expert = experts[route];
+        if (expert < 0 || expert >= expert_count) {
+            if (lane == 0) act[i] = 0.0f;
+            continue;
         }
-        eoff[E] = acc;
-    }
-    grid_barrier(bcnt, bgen, &s_gen, nblk);
-
-    // ===== phase 0d: scatter（按 expert 排序路由行） =====
-    for (int r = gtid; r < R; r += nthr) {
-        int e = eidx[r];
-        volatile int* veoff = eoff;
-        int p = veoff[e] + atomicAdd(&cursor[e], 1);   // 全局排序位置 = 该 expert 起始偏移 + 局部序号
-        sorted_tok[p] = r;
-        route_ws[p] = topk_w[r];
-        inv_pos[r] = p;
-    }
-    grid_barrier(bcnt, bgen, &s_gen, nblk);
-
-    // ===== phase 1: GEMM1 + SwiGLU =====
-    // 每 warp 负责一个输出 (p, col)：p = 排序后的路由行，col ∈ [0,I)
-    // lane 负责 k 段 [lane*8, lane*8+8)（H=4096 → 64 lane × 64 元素）
-    for (int idx = blockIdx.x * 4 + warp; idx < R * I; idx += nwarps) {
-        int p = idx / I;
-        int col = idx % I;
-
-        // 二分找 expert（p 属于哪个 e）
-        int lo = 0, hi = E;
-        while (lo < hi) {
-            int mid = (lo + hi) >> 1;
-            if (eoff[mid + 1] <= p) lo = mid + 1; else hi = mid;
+        const size_t row = static_cast<size_t>(expert) * 2 * intermediate + column;
+        const uint8_t* gate_row = gate_up + row * hidden;
+        const uint8_t* up_row = gate_row + static_cast<size_t>(intermediate) * hidden;
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (int k = lane; k < hidden; k += WAVE_SIZE) {
+            const float x = bf16_to_float(input_row[k]);
+            gate += x * decode_e4m3(gate_row[k]);
+            up += x * decode_e4m3(up_row[k]);
         }
-        int e = lo;
-        if (e >= E) continue;
-
-        volatile int* vsorted = sorted_tok;
-        int r = vsorted[p];
-        int t = r / K;
-        const uint16_t* xrow = X + (size_t)t * H;
-        for (int k = tid; k < H; k += blockDim.x) sxr[k] = xrow[k];
-        __syncthreads();
-
-        const unsigned char* wg = W12 + ((size_t)e * 2 * I + col) * H;
-        const unsigned char* wu = wg + (size_t)I * H;
-        float g = 0.f, u = 0.f;
-        for (int k = lane * (H / 64); k < (lane + 1) * (H / 64); ++k) {
-            float xv = bf2f(sxr[k]);
-            g += xv * fp8_dec(wg[k], subtbl);
-            u += xv * fp8_dec(wu[k], subtbl);
-        }
-        g = warp_reduce_sum(g);
-        u = warp_reduce_sum(u);
-        g *= scale12[(size_t)e * 2 * I + col];
-        u *= scale12[(size_t)e * 2 * I + col];
+        gate = sum_wave(gate);
+        up = sum_wave(up);
         if (lane == 0) {
-            if (p == 0 && col == 0) { act[(size_t)R*I + 0] = g; act[(size_t)R*I + 1] = u; }
-            g = fminf(g, 10.0f);
-            u = fminf(fmaxf(u, -10.0f), 10.0f);
-            act[(size_t)p * I + col] = g / (1.0f + expf(-g)) * u;
+            gate = fminf(gate * gate_up_scale[row], limit);
+            up = fminf(fmaxf(up * gate_up_scale[row + intermediate], -limit), limit);
+            act[i] = gate / (1.0f + expf(-gate)) * up;
         }
-        __syncthreads();
     }
-    grid_barrier(bcnt, bgen, &s_gen, nblk);
+    decode_grid_barrier(arrivals, generation, 1);
 
-    // ===== phase 2: GEMM2 =====
-    // 每线程负责一个 (p, h) 输出，k 维遍历 I（arow/act 为 f32，权重为 fp8）
-    for (int idx = gtid; idx < R * H; idx += nthr) {
-        int p = idx / H;
-        int h = idx % H;
-        int lo2 = 0, hi2 = E;
-        while (lo2 < hi2) {
-            int mid = (lo2 + hi2) >> 1;
-            if (eoff[mid + 1] <= p) lo2 = mid + 1; else hi2 = mid;
+    for (int i = wave; i < routes * hidden; i += waves) {
+        const int route = i / hidden;
+        const int column = i % hidden;
+        const int expert = experts[route];
+        if (expert < 0 || expert >= expert_count) {
+            if (lane == 0) routed[i] = 0.0f;
+            continue;
         }
-        int e = lo2;
-        if (e >= E) { rout[idx] = 0.f; continue; }
-
-        const volatile float* arow = act + (size_t)p * I;
-        const unsigned char* wrow = Wout + ((size_t)e * H + h) * I;
-        float acc = 0.f;
-        for (int k = 0; k < I; ++k)
-            acc += arow[k] * fp8_dec(wrow[k], subtbl);
-        rout[idx] = acc * scale_wout[(size_t)e * H + h];
+        const size_t row = static_cast<size_t>(expert) * hidden + column;
+        const uint8_t* weights = down + row * intermediate;
+        const volatile float* activation = act + static_cast<size_t>(route) * intermediate;
+        float value = 0.0f;
+        for (int k = lane; k < intermediate; k += WAVE_SIZE) {
+            value += activation[k] * decode_e4m3(weights[k]);
+        }
+        value = sum_wave(value);
+        if (lane == 0) routed[i] = value * down_scale[row];
     }
-    grid_barrier(bcnt, bgen, &s_gen, nblk);
+    decode_grid_barrier(arrivals, generation, 2);
 
-    // ===== phase 3: combine =====
-    // 每线程负责一个 (t, h) 输出，Σ_k rout[p_k, h] × route_w[p_k]
-    for (int idx = gtid; idx < T * H; idx += nthr) {
-        int t = idx / H;
-        int h = idx % H;
-        float acc = 0.f;
-        volatile int* vinv = inv_pos;
-        volatile float* vrw = route_ws;
-        volatile float* vrout = rout;
-        for (int k = 0; k < K; ++k) {
-            int p = vinv[t * K + k];
-            acc += vrout[(size_t)p * H + h] * vrw[p];
+    const int thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const volatile float* contributions = routed;
+    for (int column = thread; column < hidden; column += gridDim.x * blockDim.x) {
+        float value = 0.0f;
+        for (int route = 0; route < routes; ++route) {
+            value += contributions[static_cast<size_t>(route) * hidden + column]
+                * route_weights[route];
         }
-        float v = acc;
-        uint32_t u;
-        __builtin_memcpy(&u, &v, 4);
-        Out[idx] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        const auto bf16 = __float2bfloat16(value);
+        __builtin_memcpy(output + column, &bf16, sizeof(uint16_t));
     }
 }
