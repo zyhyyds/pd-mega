@@ -1,0 +1,1277 @@
+{
+  "model": "/root/llm-models/DeepSeek-V4-Flash-Channel-INT8-w8a8",
+  "deployment": "single-node 8x BW1000, no PD separation",
+  "timestamp": 110888.346621281,
+  "sections": {
+    "qualitative": {
+      "The capital of France is": {
+        "prompt_tokens": 5,
+        "new_token_ids": [
+          11111,
+          64465,
+          361,
+          582,
+          9628,
+          3362,
+          223,
+          18,
+          201,
+          95,
+          128820,
+          201,
+          128817,
+          201,
+          5263,
+          9543
+        ],
+        "text": " Paris.\",\n    \"label\": 0\n}<｜end▁of▁file｜>\n<｜begin▁of▁file▁name｜>\ndata/t",
+        "elapsed_s": 25.274,
+        "tokens_per_second": 0.633
+      },
+      "1 + 1 =": {
+        "prompt_tokens": 5,
+        "new_token_ids": [
+          223,
+          20,
+          201,
+          361,
+          1915,
+          223,
+          20,
+          940,
+          223,
+          19,
+          438,
+          223,
+          21,
+          201,
+          361,
+          1915
+        ],
+        "text": " 2\n    // 2 + 1 = 3\n    //",
+        "elapsed_s": 10.187,
+        "tokens_per_second": 1.571
+      },
+      "The sun rises in the": {
+        "prompt_tokens": 5,
+        "new_token_ids": [
+          16115,
+          16,
+          223,
+          13051,
+          1255,
+          20554,
+          58778,
+          320,
+          20,
+          16,
+          223,
+          1968,
+          14759,
+          1847,
+          1968,
+          17506
+        ],
+        "text": " east. 太阳从东方升起。2. 东方的；东部的",
+        "elapsed_s": 10.311,
+        "tokens_per_second": 1.552
+      },
+      "Hello, my name is": {
+        "prompt_tokens": 5,
+        "new_token_ids": [
+          680,
+          2852,
+          95,
+          305,
+          342,
+          1030,
+          680,
+          615,
+          95,
+          1737,
+          3072,
+          2148,
+          11,
+          223,
+          1823,
+          24800
+        ],
+        "text": " {name} and I am {age} years old.\")  # Output",
+        "elapsed_s": 10.017,
+        "tokens_per_second": 1.597
+      },
+      "Water boils at": {
+        "prompt_tokens": 3,
+        "new_token_ids": [
+          223,
+          1457,
+          10704,
+          41104,
+          64465,
+          361,
+          582,
+          9628,
+          3362,
+          223,
+          18,
+          201,
+          95,
+          128820,
+          201,
+          128817
+        ],
+        "text": " 100 degrees Celsius.\",\n    \"label\": 0\n}<｜end▁of▁file｜>\n<｜begin▁of▁file▁name｜>",
+        "elapsed_s": 9.796,
+        "tokens_per_second": 1.633
+      },
+      "Python is a": {
+        "prompt_tokens": 3,
+        "new_token_ids": [
+          1669,
+          12675,
+          14,
+          26398,
+          14,
+          18567,
+          305,
+          2873,
+          28484,
+          104025,
+          4063,
+          16,
+          15255,
+          344,
+          6558,
+          304
+        ],
+        "text": " high-level, interpreted, interactive and object-oriented scripting language. Python is designed to",
+        "elapsed_s": 9.649,
+        "tokens_per_second": 1.658
+      },
+      "DeepSeek-V4 is": {
+        "prompt_tokens": 6,
+        "new_token_ids": [
+          260,
+          8959,
+          7703,
+          2645,
+          396,
+          588,
+          366,
+          1505,
+          362,
+          260,
+          6890,
+          294,
+          10017,
+          16,
+          3211,
+          14
+        ],
+        "text": " a powerful AI model that can be used for a variety of tasks. However,",
+        "elapsed_s": 10.543,
+        "tokens_per_second": 1.518
+      },
+      "The quick brown fox jumps over": {
+        "prompt_tokens": 6,
+        "new_token_ids": [
+          270,
+          41638,
+          6397,
+          16,
+          455,
+          4787,
+          13769,
+          46012,
+          54994,
+          1060,
+          270,
+          41638,
+          6397,
+          16,
+          455,
+          4787
+        ],
+        "text": " the lazy dog. The quick brown fox jumps over the lazy dog. The quick",
+        "elapsed_s": 10.293,
+        "tokens_per_second": 1.554
+      }
+    },
+    "decode_compare": {
+      "prompt": "The capital of France is",
+      "prompt_tokens": 5,
+      "prefill_s": 1.2501,
+      "new_tokens": 16,
+      "rounds": 5,
+      "backends": [
+        "eager",
+        "megakernel",
+        "attn",
+        "hc",
+        "megakernel+attn+hc"
+      ],
+      "median_tokens_per_second": {
+        "eager": 1.6779,
+        "megakernel": 2.8792,
+        "attn": 1.9313,
+        "hc": 2.2747,
+        "megakernel+attn+hc": 8.3984
+      },
+      "samples": {
+        "eager": [
+          1.6693,
+          1.6711,
+          1.685,
+          1.6779,
+          1.6852
+        ],
+        "megakernel": [
+          2.7872,
+          2.8802,
+          2.8792,
+          2.8399,
+          2.8877
+        ],
+        "attn": [
+          1.9192,
+          1.9344,
+          1.9313,
+          1.9297,
+          1.9529
+        ],
+        "hc": [
+          2.2581,
+          2.2794,
+          2.2747,
+          2.2514,
+          2.2856
+        ],
+        "megakernel+attn+hc": [
+          8.3984,
+          8.4008,
+          8.3553,
+          8.202,
+          8.5867
+        ]
+      },
+      "rounds_detail": [
+        {
+          "round": 1,
+          "metrics": {
+            "eager": {
+              "tokens_per_second": 1.6693,
+              "seconds": 9.5849,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "megakernel": {
+              "tokens_per_second": 2.7872,
+              "seconds": 5.7405,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "attn": {
+              "tokens_per_second": 1.9192,
+              "seconds": 8.337,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "hc": {
+              "tokens_per_second": 2.2581,
+              "seconds": 7.0856,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "megakernel+attn+hc": {
+              "tokens_per_second": 8.3984,
+              "seconds": 1.9051,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            }
+          },
+          "same_tokens": {
+            "eager": true,
+            "megakernel": true,
+            "attn": true,
+            "hc": false,
+            "megakernel+attn+hc": false
+          }
+        },
+        {
+          "round": 2,
+          "metrics": {
+            "megakernel+attn+hc": {
+              "tokens_per_second": 8.4008,
+              "seconds": 1.9046,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "hc": {
+              "tokens_per_second": 2.2794,
+              "seconds": 7.0193,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "attn": {
+              "tokens_per_second": 1.9344,
+              "seconds": 8.2713,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "megakernel": {
+              "tokens_per_second": 2.8802,
+              "seconds": 5.5551,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "eager": {
+              "tokens_per_second": 1.6711,
+              "seconds": 9.5745,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            }
+          },
+          "same_tokens": {
+            "eager": true,
+            "megakernel": true,
+            "attn": true,
+            "hc": false,
+            "megakernel+attn+hc": false
+          }
+        },
+        {
+          "round": 3,
+          "metrics": {
+            "eager": {
+              "tokens_per_second": 1.685,
+              "seconds": 9.4954,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "megakernel": {
+              "tokens_per_second": 2.8792,
+              "seconds": 5.5571,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "attn": {
+              "tokens_per_second": 1.9313,
+              "seconds": 8.2846,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "hc": {
+              "tokens_per_second": 2.2747,
+              "seconds": 7.0339,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "megakernel+attn+hc": {
+              "tokens_per_second": 8.3553,
+              "seconds": 1.915,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            }
+          },
+          "same_tokens": {
+            "eager": true,
+            "megakernel": true,
+            "attn": true,
+            "hc": false,
+            "megakernel+attn+hc": false
+          }
+        },
+        {
+          "round": 4,
+          "metrics": {
+            "megakernel+attn+hc": {
+              "tokens_per_second": 8.202,
+              "seconds": 1.9507,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "hc": {
+              "tokens_per_second": 2.2514,
+              "seconds": 7.1066,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "attn": {
+              "tokens_per_second": 1.9297,
+              "seconds": 8.2913,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "megakernel": {
+              "tokens_per_second": 2.8399,
+              "seconds": 5.634,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "eager": {
+              "tokens_per_second": 1.6779,
+              "seconds": 9.5359,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            }
+          },
+          "same_tokens": {
+            "eager": true,
+            "megakernel": true,
+            "attn": true,
+            "hc": false,
+            "megakernel+attn+hc": false
+          }
+        },
+        {
+          "round": 5,
+          "metrics": {
+            "eager": {
+              "tokens_per_second": 1.6852,
+              "seconds": 9.4947,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "megakernel": {
+              "tokens_per_second": 2.8877,
+              "seconds": 5.5407,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "attn": {
+              "tokens_per_second": 1.9529,
+              "seconds": 8.1931,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                9543,
+                30682
+              ]
+            },
+            "hc": {
+              "tokens_per_second": 2.2856,
+              "seconds": 7.0003,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            },
+            "megakernel+attn+hc": {
+              "tokens_per_second": 8.5867,
+              "seconds": 1.8633,
+              "token_ids": [
+                64465,
+                361,
+                582,
+                9628,
+                3362,
+                223,
+                18,
+                201,
+                95,
+                128820,
+                201,
+                128817,
+                201,
+                5263,
+                17,
+                20692
+              ]
+            }
+          },
+          "same_tokens": {
+            "eager": true,
+            "megakernel": true,
+            "attn": true,
+            "hc": false,
+            "megakernel+attn+hc": false
+          }
+        }
+      ],
+      "agreement_vs_reference": {
+        "megakernel": {
+          "same_tokens": true,
+          "first_logit_mae": 0.18003291,
+          "first_logit_max_abs": 1.25
+        },
+        "attn": {
+          "same_tokens": true,
+          "first_logit_mae": 0.15029711,
+          "first_logit_max_abs": 0.9375
+        },
+        "hc": {
+          "same_tokens": true,
+          "first_logit_mae": 0.19308458,
+          "first_logit_max_abs": 1.5
+        },
+        "megakernel+attn+hc": {
+          "same_tokens": true,
+          "first_logit_mae": 0.18652365,
+          "first_logit_max_abs": 1.0
+        }
+      },
+      "reference": "eager",
+      "speedup_vs_eager": {
+        "eager": 1.0,
+        "megakernel": 1.716,
+        "attn": 1.151,
+        "hc": 1.3557,
+        "megakernel+attn+hc": 5.0054
+      }
+    },
+    "window_crossing_compare": {
+      "prompt": "The capital of France is",
+      "prompt_tokens": 132,
+      "prefill_s": 3.5427,
+      "new_tokens": 8,
+      "rounds": 1,
+      "backends": [
+        "eager",
+        "megakernel",
+        "attn",
+        "hc",
+        "megakernel+attn+hc"
+      ],
+      "median_tokens_per_second": {
+        "eager": 1.6907,
+        "megakernel": 2.9348,
+        "attn": 1.9686,
+        "hc": 2.273,
+        "megakernel+attn+hc": 8.4911
+      },
+      "samples": {
+        "eager": [
+          1.6907
+        ],
+        "megakernel": [
+          2.9348
+        ],
+        "attn": [
+          1.9686
+        ],
+        "hc": [
+          2.273
+        ],
+        "megakernel+attn+hc": [
+          8.4911
+        ]
+      },
+      "rounds_detail": [
+        {
+          "round": 1,
+          "metrics": {
+            "eager": {
+              "tokens_per_second": 1.6907,
+              "seconds": 4.7317,
+              "token_ids": [
+                8760,
+                344,
+                671,
+                6102,
+                294,
+                8760,
+                344,
+                671
+              ]
+            },
+            "megakernel": {
+              "tokens_per_second": 2.9348,
+              "seconds": 2.7259,
+              "token_ids": [
+                8760,
+                344,
+                671,
+                6102,
+                294,
+                8760,
+                344,
+                671
+              ]
+            },
+            "attn": {
+              "tokens_per_second": 1.9686,
+              "seconds": 4.0639,
+              "token_ids": [
+                8760,
+                344,
+                671,
+                6102,
+                294,
+                8760,
+                344,
+                671
+              ]
+            },
+            "hc": {
+              "tokens_per_second": 2.273,
+              "seconds": 3.5196,
+              "token_ids": [
+                8760,
+                344,
+                671,
+                6102,
+                294,
+                8760,
+                344,
+                671
+              ]
+            },
+            "megakernel+attn+hc": {
+              "tokens_per_second": 8.4911,
+              "seconds": 0.9422,
+              "token_ids": [
+                8760,
+                344,
+                671,
+                6102,
+                294,
+                8760,
+                344,
+                671
+              ]
+            }
+          },
+          "same_tokens": {
+            "eager": true,
+            "megakernel": true,
+            "attn": true,
+            "hc": true,
+            "megakernel+attn+hc": true
+          }
+        }
+      ],
+      "agreement_vs_reference": {
+        "megakernel": {
+          "same_tokens": true,
+          "first_logit_mae": 0.47866538,
+          "first_logit_max_abs": 3.09375
+        },
+        "attn": {
+          "same_tokens": true,
+          "first_logit_mae": 0.31696588,
+          "first_logit_max_abs": 2.125
+        },
+        "hc": {
+          "same_tokens": true,
+          "first_logit_mae": 0.38864878,
+          "first_logit_max_abs": 2.2578125
+        },
+        "megakernel+attn+hc": {
+          "same_tokens": true,
+          "first_logit_mae": 0.6448887,
+          "first_logit_max_abs": 5.1875
+        }
+      },
+      "reference": "eager",
+      "speedup_vs_eager": {
+        "eager": 1.0,
+        "megakernel": 1.7358,
+        "attn": 1.1643,
+        "hc": 1.3444,
+        "megakernel+attn+hc": 5.0222
+      }
+    },
+    "prefill": {
+      "128": {
+        "seconds": 5.371,
+        "tokens_per_second": 23.83
+      },
+      "512": {
+        "seconds": 7.348,
+        "tokens_per_second": 69.68
+      },
+      "1024": {
+        "seconds": 8.466,
+        "tokens_per_second": 120.96
+      },
+      "2048": {
+        "seconds": 10.15,
+        "tokens_per_second": 201.77
+      }
+    },
+    "batch": {
+      "1": {
+        "seconds": 19.121,
+        "generated_tokens_total": 32,
+        "aggregate_tokens_per_second": 1.674,
+        "seconds_per_step": 0.5975
+      },
+      "2": {
+        "seconds": 28.418,
+        "generated_tokens_total": 64,
+        "aggregate_tokens_per_second": 2.252,
+        "seconds_per_step": 0.8881
+      },
+      "4": {
+        "seconds": 41.17,
+        "generated_tokens_total": 128,
+        "aggregate_tokens_per_second": 3.109,
+        "seconds_per_step": 1.2866
+      },
+      "8": {
+        "seconds": 62.092,
+        "generated_tokens_total": 256,
+        "aggregate_tokens_per_second": 4.123,
+        "seconds_per_step": 1.9404
+      },
+      "16": {
+        "seconds": 95.893,
+        "generated_tokens_total": 512,
+        "aggregate_tokens_per_second": 5.339,
+        "seconds_per_step": 2.9967
+      }
+    },
+    "long_generation": {
+      "eager": {
+        "64": {
+          "seconds": 38.15,
+          "tokens": 64,
+          "tokens_per_second": 1.678
+        },
+        "128": {
+          "seconds": 77.04,
+          "tokens": 128,
+          "tokens_per_second": 1.661
+        },
+        "256": {
+          "seconds": 154.13,
+          "tokens": 256,
+          "tokens_per_second": 1.661
+        }
+      },
+      "megakernel+attn+hc": {
+        "64": {
+          "seconds": 8.7,
+          "tokens": 64,
+          "tokens_per_second": 7.358
+        },
+        "128": {
+          "seconds": 16.33,
+          "tokens": 128,
+          "tokens_per_second": 7.837
+        },
+        "256": {
+          "seconds": 32.05,
+          "tokens": 256,
+          "tokens_per_second": 7.987
+        }
+      }
+    }
+  },
+  "load_seconds": 82.9,
+  "gpu_memory": [
+    {
+      "device": "cuda:0",
+      "name": "BW1000 64G",
+      "free_GiB": 30.05,
+      "total_GiB": 63.98,
+      "used_GiB": 33.93
+    },
+    {
+      "device": "cuda:1",
+      "name": "BW1000 64G",
+      "free_GiB": 32.03,
+      "total_GiB": 63.98,
+      "used_GiB": 31.96
+    },
+    {
+      "device": "cuda:2",
+      "name": "BW1000 64G",
+      "free_GiB": 32.01,
+      "total_GiB": 63.98,
+      "used_GiB": 31.98
+    },
+    {
+      "device": "cuda:3",
+      "name": "BW1000 64G",
+      "free_GiB": 32.03,
+      "total_GiB": 63.98,
+      "used_GiB": 31.96
+    },
+    {
+      "device": "cuda:4",
+      "name": "BW1000 64G",
+      "free_GiB": 25.73,
+      "total_GiB": 63.98,
+      "used_GiB": 38.25
+    },
+    {
+      "device": "cuda:5",
+      "name": "BW1000 64G",
+      "free_GiB": 25.73,
+      "total_GiB": 63.98,
+      "used_GiB": 38.25
+    },
+    {
+      "device": "cuda:6",
+      "name": "BW1000 64G",
+      "free_GiB": 25.73,
+      "total_GiB": 63.98,
+      "used_GiB": 38.25
+    },
+    {
+      "device": "cuda:7",
+      "name": "BW1000 64G",
+      "free_GiB": 32.01,
+      "total_GiB": 63.98,
+      "used_GiB": 31.98
+    }
+  ],
+  "config": {
+    "model_type": "deepseek_v4",
+    "num_hidden_layers": 43,
+    "hidden_size": 4096,
+    "moe_intermediate_size": 2048,
+    "n_routed_experts": 256,
+    "num_experts_per_tok": 6,
+    "vocab_size": 129280,
+    "backends": [
+      "eager",
+      "megakernel",
+      "attn",
+      "hc",
+      "megakernel+attn+hc"
+    ]
+  },
+  "final_gpu_memory": [
+    {
+      "device": "cuda:0",
+      "name": "BW1000 64G",
+      "free_GiB": 23.04,
+      "total_GiB": 63.98,
+      "used_GiB": 40.95
+    },
+    {
+      "device": "cuda:1",
+      "name": "BW1000 64G",
+      "free_GiB": 24.97,
+      "total_GiB": 63.98,
+      "used_GiB": 39.01
+    },
+    {
+      "device": "cuda:2",
+      "name": "BW1000 64G",
+      "free_GiB": 27.04,
+      "total_GiB": 63.98,
+      "used_GiB": 36.94
+    },
+    {
+      "device": "cuda:3",
+      "name": "BW1000 64G",
+      "free_GiB": 24.91,
+      "total_GiB": 63.98,
+      "used_GiB": 39.07
+    },
+    {
+      "device": "cuda:4",
+      "name": "BW1000 64G",
+      "free_GiB": 20.79,
+      "total_GiB": 63.98,
+      "used_GiB": 43.2
+    },
+    {
+      "device": "cuda:5",
+      "name": "BW1000 64G",
+      "free_GiB": 20.79,
+      "total_GiB": 63.98,
+      "used_GiB": 43.2
+    },
+    {
+      "device": "cuda:6",
+      "name": "BW1000 64G",
+      "free_GiB": 20.79,
+      "total_GiB": 63.98,
+      "used_GiB": 43.2
+    },
+    {
+      "device": "cuda:7",
+      "name": "BW1000 64G",
+      "free_GiB": 27.04,
+      "total_GiB": 63.98,
+      "used_GiB": 36.94
+    }
+  ],
+  "kv_cache": {
+    "bytes_per_token": 49536,
+    "free_GiB": 189.38,
+    "est_max_context_tokens": 4104954
+  }
+}

@@ -24,7 +24,7 @@ def main():
     for index, used in enumerate(used_gib):
         print(f"[mem] GPU{index}: used={used:.1f}GB", flush=True)
     results = {
-        "model": "DeepSeek-V4-Flash-FP8-Channel",
+        "model": "DeepSeek-V4-Flash-Channel-INT8-w8a8",
         "deployment": f"{len(memory)}x {torch.cuda.get_device_name(device)}, FP8 weights, {config.num_hidden_layers} layers",
         "gpu_mem_GB": used_gib,
     }

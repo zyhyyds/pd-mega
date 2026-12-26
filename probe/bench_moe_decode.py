@@ -27,9 +27,9 @@ def load_experts(root, config, layer, expert_ids, device):
     experts = SimpleNamespace(
         num_experts=config.num_local_experts,
         limit=config.swiglu_limit,
-        gate_up_proj=torch.empty((n, 2 * i, h), dtype=torch.float8_e4m3fn, device=device),
+        gate_up_proj=torch.empty((n, 2 * i, h), dtype=torch.int8, device=device),
         gate_up_scale=torch.empty((n, 2 * i, 1), dtype=torch.float32, device=device),
-        down_proj=torch.empty((n, h, i), dtype=torch.float8_e4m3fn, device=device),
+        down_proj=torch.empty((n, h, i), dtype=torch.int8, device=device),
         down_scale=torch.empty((n, h, 1), dtype=torch.float32, device=device),
     )
     read_bytes = 0
@@ -54,10 +54,7 @@ def load_experts(root, config, layer, expert_ids, device):
                     if tensor.shape != target.shape or tensor.dtype != target.dtype:
                         raise ValueError(f"Unexpected weight format for {key}")
                     read_bytes += tensor.numel() * tensor.element_size()
-                    if kind == "weight":
-                        target.view(torch.uint8).copy_(tensor.view(torch.uint8))
-                    else:
-                        target.copy_(tensor)
+                    target.copy_(tensor)
     return experts, read_bytes
 
 
@@ -70,6 +67,28 @@ def reference_fp32(experts, x, route_slots, route_weights):
         gate, up = F.linear(x, gate_up).chunk(2, dim=-1)
         activated = F.silu(gate.clamp(max=experts.limit)) * up.clamp(-experts.limit, experts.limit)
         result += F.linear(activated, down) * route_weights[0, position]
+    return result.bfloat16().float()
+
+
+def quantize_int8_activation(x):
+    scale = x.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0
+    q = torch.round(x.float() / scale).clamp(-128, 127)
+    return q, scale
+
+
+def reference_int8_w8a8(experts, x, route_slots, route_weights):
+    """Exact per-token W8A8 reference: int8 activations/weights with f32 scales."""
+    result = torch.zeros_like(x, dtype=torch.float32)
+    xq, x_scale = quantize_int8_activation(x)
+    for position, slot in enumerate(route_slots):
+        gate_up = F.linear(xq.double(), experts.gate_up_proj[slot].double()).float()
+        gate_up = gate_up * x_scale * experts.gate_up_scale[slot].float().squeeze(-1)
+        gate, up = gate_up.chunk(2, dim=-1)
+        activated = F.silu(gate.clamp(max=experts.limit)) * up.clamp(-experts.limit, experts.limit)
+        aq, a_scale = quantize_int8_activation(activated)
+        down = F.linear(aq.double(), experts.down_proj[slot].double()).float()
+        down = down * a_scale * experts.down_scale[slot].float().squeeze(-1)
+        result += down * route_weights[0, position]
     return result.bfloat16().float()
 
 
@@ -136,15 +155,17 @@ def main():
         weights = weights / weights.sum()
         cases.append((x, ids, weights))
         reference = reference_fp32(experts, x, slots, weights)
-        errors = {}
+        reference_w8a8 = reference_int8_w8a8(experts, x, slots, weights)
+        errors = {"vs_fp32": {}, "vs_w8a8": {}}
         for name, fn in implementation.items():
             actual = fn(experts, x, ids, weights)
             if not torch.isfinite(actual).all():
                 raise RuntimeError(f"{name} returned non-finite output for case {case}")
-            errors[name] = relative_mae(actual, reference)
-        if not torch.isfinite(reference).all() or errors["megakernel"] > 0.005:
-            raise RuntimeError(f"Case {case} failed the FP32 reference check: {errors}")
-        print(json.dumps({"case": case, "relative_mae_vs_fp32": errors}), flush=True)
+            errors["vs_fp32"][name] = relative_mae(actual, reference)
+            errors["vs_w8a8"][name] = relative_mae(actual, reference_w8a8)
+        if not torch.isfinite(reference_w8a8).all() or errors["vs_w8a8"]["megakernel"] > 0.005:
+            raise RuntimeError(f"Case {case} failed the W8A8 reference check: {errors}")
+        print(json.dumps({"case": case, "relative_mae": errors}), flush=True)
 
     for fn in implementation.values():
         for case in cases:

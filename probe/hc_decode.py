@@ -1,8 +1,8 @@
 """gfx936 fused Hyper-Connection (mHC) decode for DeepSeek-V4 (T=1).
 
-Replaces DeepseekV4HyperConnection.forward on single-token decode with two
-small HIP kernels: normalized projection + Sinkhorn/collapse. Prefill and
-unsupported shapes fall back to the original transformers implementation.
+Replaces DeepseekV4HyperConnection.forward, the decoder-layer residual mixing,
+and the single-row RMSNorm on decode with HIP kernels. Prefill and unsupported
+shapes fall back to the original transformers implementation.
 """
 
 from contextlib import contextmanager
@@ -27,35 +27,124 @@ class HyperConnectionDecode:
             or getattr(module, "hc_mult", None) != 4
         ):
             return None
-        x = hidden_streams.contiguous()
-        fn = module.fn.detach().float().contiguous()
-        base = module.base.detach().float().contiguous()
-        scale = module.scale.detach().float().contiguous()
-        norm_eps = float(module.input_norm.eps)
-        hc_eps = float(module.hc_eps)
-        iterations = int(module.hc_sinkhorn_iters)
+        if not hidden_streams.is_contiguous():
+            hidden_streams = hidden_streams.contiguous()
+        cached = getattr(module, "_hc_fused_f32", None)
+        if cached is None:
+            fn = module.fn.detach().float().contiguous()
+            base = module.base.detach().float().contiguous()
+            scale = module.scale.detach().float().contiguous()
+            norm_eps = float(module.input_norm.eps)
+            hc_eps = float(module.hc_eps)
+            iterations = int(module.hc_sinkhorn_iters)
+            cached = (fn, base, scale, norm_eps, hc_eps, iterations)
+            module._hc_fused_f32 = cached
+        fn, base, scale, norm_eps, hc_eps, iterations = cached
+        device = hidden_streams.device
+        buffers = module.__dict__.get("_fused_hc_bufs")
+        if buffers is None or buffers[0].device != device:
+            buffers = (
+                torch.empty(24, dtype=torch.float32, device=device),
+                torch.empty((1, 1, 4), dtype=torch.float32, device=device),
+                torch.empty((1, 1, 4, 4), dtype=torch.float32, device=device),
+                torch.empty((1, 1, 4096), dtype=torch.bfloat16, device=device),
+            )
+            module._fused_hc_bufs = buffers
         post, comb, collapsed = self.extension.hyper_connection_decode(
-            x, fn, base, scale, norm_eps, hc_eps, iterations
+            hidden_streams, fn, base, scale, norm_eps, hc_eps, iterations, *buffers
         )
         self.calls += 1
         self.layers.add(id(module))
         return post, comb, collapsed
 
+    def _mix(self, hidden_streams, branch, post, comb, out=None):
+        if not branch.is_contiguous():
+            branch = branch.contiguous()
+        if out is None:
+            return self.extension.hyper_connection_mix(hidden_streams, branch, post, comb)
+        return self.extension.hyper_connection_mix(
+            hidden_streams, branch, post, comb, out
+        )
+
+    @staticmethod
+    def _rmsnorm_ready(module, x):
+        return (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.dim() >= 1
+            and x.numel() == x.shape[-1]
+            and 0 < x.shape[-1] <= 8192
+            and module.weight.is_cuda
+            and module.weight.dtype in (torch.float32, torch.bfloat16)
+            and module.weight.is_contiguous()
+            and module.weight.numel() == x.shape[-1]
+        )
+
     @contextmanager
     def enabled(self):
         import transformers.models.deepseek_v4.modeling_deepseek_v4 as modeling
 
-        cls = modeling.DeepseekV4HyperConnection
-        original = cls.forward
+        hc_cls = modeling.DeepseekV4HyperConnection
+        layer_cls = modeling.DeepseekV4DecoderLayer
+        norm_cls = modeling.DeepseekV4RMSNorm
+        original_hc = hc_cls.forward
+        original_layer = layer_cls.forward
+        original_norm = norm_cls.forward
 
-        def fused_forward(module, hidden_streams):
+        def fused_hc_forward(module, hidden_streams):
             result = self._decode_forward(module, hidden_streams)
             if result is not None:
                 return result
-            return original(module, hidden_streams)
+            return original_hc(module, hidden_streams)
 
-        cls.forward = fused_forward
+        def fused_layer_forward(layer, hidden_states, input_ids=None, **kwargs):
+            if (
+                not hidden_states.is_cuda
+                or hidden_states.dtype != torch.bfloat16
+                or hidden_states.dim() != 4
+                or tuple(hidden_states.shape) != (1, 1, 4, 4096)
+            ):
+                return original_layer(layer, hidden_states, input_ids=input_ids, **kwargs)
+            device = hidden_states.device
+            mix_bufs = layer.__dict__.get("_fused_mix_bufs")
+            if mix_bufs is None or mix_bufs[0].device != device:
+                mix_bufs = (
+                    torch.empty((1, 1, 4, 4096), dtype=torch.bfloat16, device=device),
+                    torch.empty((1, 1, 4, 4096), dtype=torch.bfloat16, device=device),
+                )
+                layer._fused_mix_bufs = mix_bufs
+            post, comb, collapsed = layer.attn_hc(hidden_states)
+            attn_output, _ = layer.self_attn(layer.input_layernorm(collapsed), **kwargs)
+            hidden_states = self._mix(
+                hidden_states, attn_output, post, comb, mix_bufs[0]
+            )
+            post, comb, collapsed = layer.ffn_hc(hidden_states)
+            mlp_output = layer.mlp(layer.post_attention_layernorm(collapsed), input_ids=input_ids)
+            return self._mix(hidden_states, mlp_output, post, comb, mix_bufs[1])
+
+        def fused_norm_forward(module, x):
+            if self._rmsnorm_ready(module, x):
+                out = module.__dict__.get("_fused_norm_out")
+                if (
+                    out is None
+                    or out.device != x.device
+                    or out.dtype != x.dtype
+                    or out.shape != x.shape
+                ):
+                    out = torch.empty_like(x)
+                    module._fused_norm_out = out
+                return self.extension.rmsnorm_bf16(
+                    x, module.weight, float(module.variance_epsilon), out
+                )
+            return original_norm(module, x)
+
+        hc_cls.forward = fused_hc_forward
+        layer_cls.forward = fused_layer_forward
+        norm_cls.forward = fused_norm_forward
         try:
             yield
         finally:
-            cls.forward = original
+            hc_cls.forward = original_hc
+            layer_cls.forward = original_layer
+            norm_cls.forward = original_norm

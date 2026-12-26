@@ -76,7 +76,7 @@ class RuntimeTest(unittest.TestCase):
         for index in range(expert.num_experts):
             for projection, shape in ((1, (16, 32)), (2, (32, 16)), (3, (16, 32))):
                 prefix = f"layers.0.ffn.experts.{index}.w{projection}"
-                tensors[prefix + ".weight"] = torch.full(shape, float(projection)).to(v4_loader.FP8)
+                tensors[prefix + ".weight"] = torch.full(shape, float(projection)).to(v4_loader.INT8)
                 tensors[prefix + ".scale"] = torch.full((shape[0], 1), index + 0.5)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

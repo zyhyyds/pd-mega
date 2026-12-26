@@ -19,10 +19,22 @@ static void check_attn_tensor(
         && tensor.scalar_type() == dtype, name, " must be contiguous with expected dtype/device");
 }
 
+static void check_attn_out(
+    const std::optional<torch::Tensor>& out, const torch::Tensor& ref,
+    at::ScalarType dtype, int64_t numel, const char* name) {
+    if (!out.has_value()) return;
+    const auto& tensor = *out;
+    TORCH_CHECK(tensor.device() == ref.device() && tensor.is_contiguous()
+        && tensor.scalar_type() == dtype && tensor.numel() == numel,
+        name, " must be contiguous with expected dtype/device/size");
+}
+
 std::tuple<torch::Tensor, torch::Tensor> qkv_norm_rope(
     const torch::Tensor& q_in, const torch::Tensor& kv_in,
     const torch::Tensor& kv_weight, const torch::Tensor& cos_buf,
-    const torch::Tensor& sin_buf, int64_t heads, double eps) {
+    const torch::Tensor& sin_buf, int64_t heads, double eps,
+    const std::optional<torch::Tensor>& q_out_in = std::nullopt,
+    const std::optional<torch::Tensor>& kv_out_in = std::nullopt) {
     TORCH_CHECK(heads > 0 && heads <= 255, "invalid head count");
     check_attn_tensor(q_in, q_in, torch::kBFloat16, "q_in");
     check_attn_tensor(kv_in, q_in, torch::kBFloat16, "kv_in");
@@ -34,9 +46,16 @@ std::tuple<torch::Tensor, torch::Tensor> qkv_norm_rope(
     TORCH_CHECK(kv_weight.numel() == ATTN_HEAD_DIM, "kv_weight shape mismatch");
     TORCH_CHECK(cos_buf.numel() == ATTN_ROPE_PAIRS && sin_buf.numel() == ATTN_ROPE_PAIRS,
         "cos/sin shape mismatch");
-
-    auto q_out = torch::empty({heads, ATTN_HEAD_DIM}, q_in.options());
-    auto kv_out = torch::empty({ATTN_HEAD_DIM}, q_in.options());
+    TORCH_CHECK(q_out_in.has_value() == kv_out_in.has_value(),
+        "q_out and kv_out must be provided together");
+    if (q_out_in.has_value()) {
+        check_attn_out(*q_out_in, q_in, torch::kBFloat16, heads * ATTN_HEAD_DIM, "q_out");
+        check_attn_out(*kv_out_in, q_in, torch::kBFloat16, ATTN_HEAD_DIM, "kv_out");
+    }
+    auto q_out = q_out_in.has_value()
+        ? *q_out_in : torch::empty({heads, ATTN_HEAD_DIM}, q_in.options());
+    auto kv_out = kv_out_in.has_value()
+        ? *kv_out_in : torch::empty({ATTN_HEAD_DIM}, q_in.options());
     const c10::DeviceGuard guard(q_in.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
     hipLaunchKernelGGL(qkv_norm_rope_kernel,
@@ -113,7 +132,106 @@ torch::Tensor attention_decode(
         reinterpret_cast<const uint16_t*>(cos_ptr),
         reinterpret_cast<const uint16_t*>(sin_ptr),
         conjugate_rope ? 1 : 0,
-        static_cast<int>(heads), static_cast<int>(seq_len), static_cast<float>(scale));
+        static_cast<int>(heads), static_cast<int>(seq_len), static_cast<float>(scale),
+        nullptr, nullptr, nullptr, 0, 0);
+    check_attn_hip(hipGetLastError());
+    return out;
+}
+
+torch::Tensor attention_decode_split(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const std::optional<torch::Tensor>& mask,
+    const std::optional<torch::Tensor>& k2, const std::optional<torch::Tensor>& v2,
+    const std::optional<torch::Tensor>& mask2,
+    const torch::Tensor& sinks,
+    const std::optional<torch::Tensor>& out_cos,
+    const std::optional<torch::Tensor>& out_sin,
+    bool conjugate_rope,
+    int64_t heads, int64_t head_dim, int64_t seq_len, int64_t seq_len2, double scale,
+    const std::optional<torch::Tensor>& out_in = std::nullopt) {
+    TORCH_CHECK(head_dim == ATTN_HEAD_DIM, "attention kernel expects head_dim=512");
+    TORCH_CHECK(heads > 0 && heads <= 256, "invalid head count");
+    TORCH_CHECK(seq_len >= 0 && seq_len2 >= 0, "invalid sequence length");
+    check_attn_tensor(q, q, torch::kBFloat16, "q");
+    check_attn_tensor(k, q, torch::kBFloat16, "k");
+    check_attn_tensor(v, q, torch::kBFloat16, "v");
+    check_attn_tensor(sinks, q, torch::kFloat32, "sinks");
+    TORCH_CHECK(q.numel() == heads * head_dim, "q shape mismatch");
+    TORCH_CHECK(k.numel() == seq_len * head_dim, "k shape mismatch");
+    TORCH_CHECK(v.numel() == seq_len * head_dim, "v shape mismatch");
+    TORCH_CHECK(sinks.numel() == heads, "sinks shape mismatch");
+
+    const void* mask_ptr = nullptr;
+    int mask_is_f32 = 0;
+    if (mask.has_value()) {
+        const auto& m = *mask;
+        TORCH_CHECK(m.device() == q.device() && m.is_contiguous() && m.numel() == seq_len,
+            "mask must be contiguous with seq_len elements on the same device");
+        if (m.scalar_type() == torch::kFloat32) {
+            mask_is_f32 = 1;
+        } else {
+            TORCH_CHECK(m.scalar_type() == torch::kBFloat16, "mask must be bf16 or f32");
+        }
+        mask_ptr = m.data_ptr();
+    }
+
+    const uint16_t* k2_ptr = nullptr;
+    const uint16_t* v2_ptr = nullptr;
+    const void* mask2_ptr = nullptr;
+    int mask2_is_f32 = 0;
+    if (k2.has_value() || v2.has_value()) {
+        TORCH_CHECK(k2.has_value() && v2.has_value(), "k2 and v2 must be provided together");
+        check_attn_tensor(*k2, q, torch::kBFloat16, "k2");
+        check_attn_tensor(*v2, q, torch::kBFloat16, "v2");
+        TORCH_CHECK(k2->numel() == seq_len2 * head_dim, "k2 shape mismatch");
+        TORCH_CHECK(v2->numel() == seq_len2 * head_dim, "v2 shape mismatch");
+        k2_ptr = reinterpret_cast<const uint16_t*>(k2->data_ptr());
+        v2_ptr = reinterpret_cast<const uint16_t*>(v2->data_ptr());
+    } else {
+        TORCH_CHECK(seq_len2 == 0, "seq_len2 requires k2/v2");
+    }
+    if (mask2.has_value()) {
+        const auto& m2 = *mask2;
+        TORCH_CHECK(m2.device() == q.device() && m2.is_contiguous() && m2.numel() == seq_len2,
+            "mask2 must be contiguous with seq_len2 elements on the same device");
+        if (m2.scalar_type() == torch::kFloat32) {
+            mask2_is_f32 = 1;
+        } else {
+            TORCH_CHECK(m2.scalar_type() == torch::kBFloat16, "mask2 must be bf16 or f32");
+        }
+        mask2_ptr = m2.data_ptr();
+    }
+
+    const void* cos_ptr = nullptr;
+    const void* sin_ptr = nullptr;
+    if (out_cos.has_value() || out_sin.has_value()) {
+        TORCH_CHECK(out_cos.has_value() && out_sin.has_value(),
+            "out_cos and out_sin must be provided together");
+        check_attn_tensor(*out_cos, q, torch::kBFloat16, "out_cos");
+        check_attn_tensor(*out_sin, q, torch::kBFloat16, "out_sin");
+        TORCH_CHECK(out_cos->numel() == ATTN_ROPE_PAIRS && out_sin->numel() == ATTN_ROPE_PAIRS,
+            "out_cos/out_sin shape mismatch");
+        cos_ptr = out_cos->data_ptr();
+        sin_ptr = out_sin->data_ptr();
+    }
+
+    check_attn_out(out_in, q, torch::kBFloat16, heads * head_dim, "attention out");
+    auto out = out_in.has_value()
+        ? *out_in : torch::empty({1, 1, heads, head_dim}, q.options());
+    const c10::DeviceGuard guard(q.device());
+    const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+    hipLaunchKernelGGL(attention_decode_kernel, dim3(static_cast<unsigned>(heads)),
+        dim3(ATTN_WAVE_SIZE), 0, stream,
+        reinterpret_cast<const uint16_t*>(q.data_ptr()),
+        reinterpret_cast<const uint16_t*>(k.data_ptr()),
+        reinterpret_cast<const uint16_t*>(v.data_ptr()),
+        mask_ptr, mask_is_f32, sinks.data_ptr<float>(),
+        reinterpret_cast<uint16_t*>(out.data_ptr()),
+        reinterpret_cast<const uint16_t*>(cos_ptr),
+        reinterpret_cast<const uint16_t*>(sin_ptr),
+        conjugate_rope ? 1 : 0,
+        static_cast<int>(heads), static_cast<int>(seq_len), static_cast<float>(scale),
+        k2_ptr, v2_ptr, mask2_ptr, mask2_is_f32, static_cast<int>(seq_len2));
     check_attn_hip(hipGetLastError());
     return out;
 }
@@ -121,7 +239,8 @@ torch::Tensor attention_decode(
 
 torch::Tensor gemv_bf16(
     const torch::Tensor& weight, const torch::Tensor& x,
-    int64_t rows, int64_t cols, int64_t rows_per_group) {
+    int64_t rows, int64_t cols, int64_t rows_per_group,
+    const std::optional<torch::Tensor>& out_in = std::nullopt) {
     check_attn_tensor(weight, weight, torch::kBFloat16, "weight");
     check_attn_tensor(x, weight, torch::kBFloat16, "x");
     TORCH_CHECK(weight.dim() == 2 && weight.size(0) == rows && weight.size(1) == cols,
@@ -136,7 +255,8 @@ torch::Tensor gemv_bf16(
         groups = rows / rows_per_group;
     }
     TORCH_CHECK(x.numel() == groups * cols, "x shape mismatch");
-    auto y = torch::empty({rows}, weight.options());
+    check_attn_out(out_in, weight, torch::kBFloat16, rows, "gemv out");
+    auto y = out_in.has_value() ? *out_in : torch::empty({rows}, weight.options());
     const c10::DeviceGuard guard(weight.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
     const int grid = static_cast<int>((rows + GEMV_WAVES_PER_BLOCK - 1) / GEMV_WAVES_PER_BLOCK);
@@ -217,8 +337,24 @@ torch::Tensor compress_window(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-    module.def("qkv_norm_rope", &qkv_norm_rope);
+    module.def("qkv_norm_rope", &qkv_norm_rope,
+        pybind11::arg("q_in"), pybind11::arg("kv_in"), pybind11::arg("kv_weight"),
+        pybind11::arg("cos_buf"), pybind11::arg("sin_buf"), pybind11::arg("heads"),
+        pybind11::arg("eps"),
+        pybind11::arg("q_out") = pybind11::none(),
+        pybind11::arg("kv_out") = pybind11::none());
     module.def("attention_decode", &attention_decode);
-    module.def("gemv_bf16", &gemv_bf16);
+    module.def("attention_decode_split", &attention_decode_split,
+        pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+        pybind11::arg("mask"), pybind11::arg("k2"), pybind11::arg("v2"),
+        pybind11::arg("mask2"), pybind11::arg("sinks"), pybind11::arg("out_cos"),
+        pybind11::arg("out_sin"), pybind11::arg("conjugate_rope"),
+        pybind11::arg("heads"), pybind11::arg("head_dim"), pybind11::arg("seq_len"),
+        pybind11::arg("seq_len2"), pybind11::arg("scale"),
+        pybind11::arg("out") = pybind11::none());
+    module.def("gemv_bf16", &gemv_bf16,
+        pybind11::arg("weight"), pybind11::arg("x"), pybind11::arg("rows"),
+        pybind11::arg("cols"), pybind11::arg("rows_per_group"),
+        pybind11::arg("out") = pybind11::none());
     module.def("compress_window", &compress_window);
 }

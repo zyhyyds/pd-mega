@@ -1,4 +1,4 @@
-"""Load the indexed V4-Flash channel-FP8 checkpoint on visible DCUs."""
+"""Load the indexed V4-Flash INT8-W8A8 checkpoint on visible DCUs."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -17,8 +17,8 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4RotaryEmbedding,
 )
 
-MODEL = "/root/llm-models/DeepSeek-V4-Flash-FP8-Channel"
-FP8 = torch.float8_e4m3fn
+MODEL = "/root/llm-models/DeepSeek-V4-Flash-Channel-INT8-w8a8"
+INT8 = torch.int8
 V4_FLASH_8_CARD_RANGES = (
     (0, 5), (5, 10), (10, 15), (15, 20),
     (20, 26), (26, 32), (32, 38), (38, 43),
@@ -96,10 +96,7 @@ class Checkpoint:
 def _copy_tensor(target, source, key):
     if source.shape != target.shape:
         raise ValueError(f"{key}: checkpoint shape {source.shape} != model shape {target.shape}")
-    if target.dtype == source.dtype == FP8:
-        target.view(torch.uint8).copy_(source.view(torch.uint8))
-    else:
-        target.copy_(source)
+    target.copy_(source)
 
 
 def _layer_weight_name(key):
@@ -112,15 +109,29 @@ def _layer_weight_name(key):
 def _prepare_expert_weights(expert):
     for name in ("gate_up_proj", "down_proj"):
         shape = getattr(expert, name).shape
-        setattr(expert, name, torch.nn.Parameter(torch.empty(shape, device="meta", dtype=FP8)))
+        setattr(expert, name, torch.nn.Parameter(torch.empty(shape, device="meta", dtype=INT8), requires_grad=False))
     for name, weight in (("gate_up_scale", expert.gate_up_proj), ("down_scale", expert.down_proj)):
         shape = (*weight.shape[:2], 1)
         setattr(expert, name, torch.nn.Parameter(torch.empty(shape, device="meta", dtype=torch.float32)))
 
 
+def _prepare_shared_int8(shared):
+    """Keep a packed INT8 copy of the shared expert for the T=1 fused kernel."""
+    if hasattr(shared, "_int8_gate_up"):
+        return
+    hidden = shared.gate_proj.weight.shape[1]
+    inter = shared.gate_proj.weight.shape[0]
+    device = shared.gate_proj.weight.device
+    shared._int8_gate_up = torch.empty((1, 2 * inter, hidden), dtype=INT8, device=device)
+    shared._int8_down = torch.empty((1, hidden, inter), dtype=INT8, device=device)
+    shared._int8_gate_up_scale = torch.empty((1, 2 * inter, 1), dtype=torch.float32, device=device)
+    shared._int8_down_scale = torch.empty((1, hidden, 1), dtype=torch.float32, device=device)
+
+
 def _load_layer(layer, checkpoint, layer_index):
     tensors = layer.state_dict(keep_vars=True)
     expert = layer.mlp.experts
+    shared = getattr(layer.mlp, "shared_experts", None)
     i = expert.down_proj.shape[-1]
     seen = set()
     packed = set()
@@ -141,8 +152,8 @@ def _load_layer(layer, checkpoint, layer_index):
                     start = 0 if projection == 1 else i
                     target = tensor[slot, start:start + i]
                 source = checkpoint.read(key, opened, stack)
-                if kind == "weight" and source.dtype != FP8:
-                    raise ValueError(f"{key}: expected FP8 expert weights, got {source.dtype}")
+                if kind == "weight" and source.dtype != INT8:
+                    raise ValueError(f"{key}: expected INT8 expert weights, got {source.dtype}")
                 _copy_tensor(target, source, key)
                 packed.add((slot, projection, kind))
                 continue
@@ -151,8 +162,33 @@ def _load_layer(layer, checkpoint, layer_index):
                     continue
                 raise ValueError(f"Unmapped checkpoint tensor: {key} ({name})")
             source = checkpoint.read(key, opened, stack)
-            if source.dtype == FP8:
-                scale = checkpoint.read(key.removesuffix(".weight") + ".scale", opened, stack)
+            if source.dtype == INT8:
+                scale_key = key.removesuffix(".weight") + ".scale"
+                if scale_key not in checkpoint.index:
+                    raise ValueError(f"{key}: missing per-channel INT8 scale {scale_key}")
+                scale = checkpoint.read(scale_key, opened, stack)
+                if (
+                    shared is not None
+                    and name.startswith("mlp.shared_experts.")
+                    and name.endswith(".weight")
+                ):
+                    proj = name[len("mlp.shared_experts."):-len(".weight")]
+                    if proj in ("gate_proj", "up_proj", "down_proj"):
+                        _prepare_shared_int8(shared)
+                        if proj == "down_proj":
+                            _copy_tensor(shared._int8_down[0], source, key)
+                            _copy_tensor(
+                                shared._int8_down_scale[0], scale.reshape(-1, 1), scale_key
+                            )
+                        else:
+                            half = shared._int8_gate_up.shape[1] // 2
+                            start = 0 if proj == "gate_proj" else half
+                            end = start + source.shape[0]
+                            _copy_tensor(shared._int8_gate_up[0, start:end], source, key)
+                            _copy_tensor(
+                                shared._int8_gate_up_scale[0, start:end],
+                                scale.reshape(-1, 1), scale_key,
+                            )
                 source = source.float() * scale.float().reshape(-1, 1)
             _copy_tensor(tensors[name], source, key)
             seen.add(name)
@@ -184,7 +220,7 @@ def _load_top(model, checkpoint, config, device):
 
 
 def apply_patches():
-    def _experts_forward_fp8(self, hidden_states, top_k_index, top_k_weights):
+    def _experts_forward_dequant(self, hidden_states, top_k_index, top_k_weights):
         final = torch.zeros_like(hidden_states)
         with torch.no_grad():
             mask = _F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
@@ -207,7 +243,7 @@ def apply_patches():
             final.index_add_(0, token_idx, cur.to(final.dtype))
         return final
 
-    DeepseekV4Experts.forward = _experts_forward_fp8
+    DeepseekV4Experts.forward = _experts_forward_dequant
 
 
 @torch.no_grad()
@@ -246,29 +282,77 @@ def load_model(model_dir=MODEL):
 
 
 def wrap_move(model):
-    """Move inputs to the owning device at each layer boundary."""
+    """Move inputs to the owning device at each layer boundary.
+
+    Uses forward pre-hooks rather than replacing instance ``forward`` methods so
+    class-level fusion patches still apply. Shared tensors (position embeddings,
+    position ids, attention mask) are copied at most once per device per forward
+    pass instead of once per layer.
+    """
+    memo = {}
 
     def to_device(value, device):
         if isinstance(value, torch.Tensor):
-            return value.to(device)
-        if isinstance(value, (tuple, list)):
-            return type(value)(to_device(item, device) for item in value)
-        if isinstance(value, dict):
-            return {key: to_device(item, device) for key, item in value.items()}
+            if value.device == device:
+                return value
+            key = (id(value), device.type, device.index)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is value:
+                return cached[1]
+            moved = value.to(device)
+            memo[key] = (value, moved)
+            return moved
+        if isinstance(value, (tuple, list, dict)):
+            key = (id(value), device.type, device.index)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is value:
+                return cached[1]
+            if isinstance(value, (tuple, list)):
+                moved = type(value)(to_device(item, device) for item in value)
+            else:
+                moved = {name: to_device(item, device) for name, item in value.items()}
+            memo[key] = (value, moved)
+            return moved
         return value
 
-    def wrap(module, device):
-        original = module.forward
+    def clear_memo(module, args, kwargs):
+        memo.clear()
 
-        def forward(*args, **kwargs):
+    model.model.register_forward_pre_hook(clear_memo, with_kwargs=True)
+
+    def wrap(module, device, rope_key=None, is_hash=None):
+        def pre_hook(module, args, kwargs):
             moved_args = tuple(to_device(value, device) for value in args)
-            moved_kwargs = {key: to_device(value, device) for key, value in kwargs.items()}
-            return original(*moved_args, **moved_kwargs)
+            moved_kwargs = {}
+            for key, value in kwargs.items():
+                if key == "input_ids":
+                    moved_kwargs[key] = (
+                        None if is_hash is False else to_device(value, device)
+                    )
+                elif key == "cache_position":
+                    moved_kwargs[key] = value
+                elif (
+                    key == "position_embeddings"
+                    and rope_key is not None
+                    and isinstance(value, dict)
+                    and rope_key in value
+                ):
+                    moved_kwargs[key] = {rope_key: to_device(value[rope_key], device)}
+                else:
+                    moved_kwargs[key] = to_device(value, device)
+            return moved_args, moved_kwargs
 
-        module.forward = forward
+        module.register_forward_pre_hook(pre_hook, with_kwargs=True)
 
     for layer in model.model.layers:
-        wrap(layer, next(layer.parameters()).device)
+        attn = getattr(layer, "self_attn", None)
+        mlp = getattr(layer, "mlp", None)
+        wrap(
+            layer,
+            next(layer.parameters()).device,
+            getattr(attn, "rope_layer_type", None) if attn is not None else None,
+            getattr(mlp, "is_hash", None) if mlp is not None else None,
+        )
     primary = model.model.embed_tokens.weight.device
     for module in (model.model.norm, model.model.hc_head, model.model.rotary_emb):
         wrap(module, primary)

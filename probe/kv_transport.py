@@ -197,3 +197,190 @@ def fetch_kv(host, port, timeout=600.0):
         sock.settimeout(timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return recv_kv(sock)
+
+
+STREAM_MAGIC = b"KVX3"
+
+
+def dump_cache_delta(cache, prev_counts=None):
+    """Snapshot the current cache as a delta against previous chunk lengths.
+
+    Fixed-size states (sliding keys, buffers, overlap states) are sent in full;
+    ``compressed_kv`` only sends entries appended since the previous chunk.
+    """
+    prev_counts = prev_counts or {}
+    layers = []
+    counts = {}
+    for index, layer in enumerate(cache.layers):
+        if not layer.is_initialized or layer.keys is None or layer.values is None:
+            raise ValueError("Cannot hand off an uninitialized cache layer")
+        state = {"keys": layer.keys, "cumulative_length": layer.cumulative_length}
+        if layer.values is not layer.keys:
+            state["values"] = layer.values
+        for name in COMPRESSOR_FIELDS:
+            if not hasattr(layer, name):
+                continue
+            mapping = getattr(layer, name)
+            if name == "entry_count":
+                state[name] = dict(mapping)
+            elif name == "compressed_kv":
+                delta_map = {}
+                for key, value in mapping.items():
+                    if value is None:
+                        delta_map[key] = None
+                        continue
+                    if not torch.is_tensor(value) or value.ndim < 2:
+                        raise ValueError(f"Invalid compressed_kv entry {name}/{key}")
+                    start = prev_counts.get((index, name, key), 0)
+                    if start > value.shape[1]:
+                        raise ValueError(f"compressed_kv shrank for layer {index} {name}/{key}")
+                    delta_map[key] = value[:, start:].detach().to("cpu").contiguous()
+                    counts[(index, name, key)] = value.shape[1]
+                state[name] = delta_map
+            else:
+                state[name] = {
+                    key: (value.detach().to("cpu").contiguous() if value is not None else None)
+                    for key, value in mapping.items()
+                }
+        layers.append(state)
+    return layers, counts
+
+
+def merge_cache_delta(accumulated, layers_delta):
+    """Merge one streamed chunk delta into an accumulated per-layer state list."""
+    if accumulated is None:
+        accumulated = [None] * len(layers_delta)
+    if len(accumulated) != len(layers_delta):
+        raise ValueError("Streamed layer count changed between chunks")
+    for index, delta in enumerate(layers_delta):
+        if not isinstance(delta, dict) or "keys" not in delta or "cumulative_length" not in delta:
+            raise ValueError(f"Layer {index}: malformed streamed delta")
+        keys = delta["keys"]
+        values = delta.get("values", keys)
+        length = delta["cumulative_length"]
+        if (
+            type(length) is not int or length < 0
+            or not torch.is_tensor(keys) or not torch.is_tensor(values)
+            or keys.ndim != 4 or keys.shape != values.shape or keys.dtype != values.dtype
+            or keys.shape[-2] > length
+        ):
+            raise ValueError(f"Layer {index}: malformed streamed sliding cache")
+        state = accumulated[index]
+        if state is None:
+            state = {"keys": keys, "cumulative_length": length}
+            if "values" in delta:
+                state["values"] = values
+            for name in COMPRESSOR_FIELDS:
+                if name not in delta:
+                    continue
+                mapping = delta[name]
+                if name == "entry_count":
+                    state[name] = dict(mapping)
+                elif name == "compressed_kv":
+                    state[name] = {
+                        key: (value.clone() if value is not None and value.shape[1] else None)
+                        for key, value in mapping.items()
+                    }
+                else:
+                    state[name] = {
+                        key: (value.clone() if value is not None else None)
+                        for key, value in mapping.items()
+                    }
+            accumulated[index] = state
+            continue
+        state["keys"] = keys
+        if "values" in delta:
+            state["values"] = values
+        else:
+            state.pop("values", None)
+        state["cumulative_length"] = length
+        for name in COMPRESSOR_FIELDS:
+            if name not in delta:
+                continue
+            mapping = delta[name]
+            if name == "entry_count":
+                state[name] = dict(mapping)
+            elif name == "compressed_kv":
+                existing = state.setdefault(name, {})
+                for key, value in mapping.items():
+                    if value is None or value.shape[1] == 0:
+                        existing.setdefault(key, None)
+                        continue
+                    previous = existing.get(key)
+                    existing[key] = value.clone() if previous is None else torch.cat(
+                        [previous, value], dim=1
+                    )
+            else:
+                state[name] = {
+                    key: (value.clone() if value is not None else None)
+                    for key, value in mapping.items()
+                }
+    return accumulated
+
+
+def _send_frame(sock, header, layers):
+    tensors = []
+    if layers is not None:
+        encoded = [_encode(layer, tensors) for layer in layers]
+        header = dict(header)
+        header["layers"] = encoded
+    header = dict(header)
+    specs = [[str(tensor.dtype), list(tensor.shape)] for tensor in tensors]
+    if any(dtype not in DTYPES for dtype, _ in specs):
+        raise ValueError("Unsupported tensor dtype in the streamed cache")
+    header["tensors"] = specs
+    body = json.dumps(header).encode()
+    if len(body) > MAX_HEADER or sum(map(payload_bytes, tensors)) > MAX_TRANSFER:
+        raise ValueError("Streamed KV message exceeds the transfer limit")
+    sock.sendall(STREAM_MAGIC + struct.pack("<I", len(body)))
+    sock.sendall(body)
+    for tensor in tensors:
+        if tensor.numel():
+            sock.sendall(memoryview(tensor.reshape(-1).view(torch.uint8).numpy()))
+
+
+def send_stream_message(sock, header, layers=None):
+    _send_frame(sock, header, layers)
+
+
+def _recv_tensors(sock, specs):
+    dimensions = []
+    total = 0
+    for name, shape in specs:
+        if name not in DTYPES or not isinstance(shape, list) or len(shape) > 4:
+            raise ValueError("Invalid streamed cache tensor type or dimensions")
+        if any(type(dim) is not int or not 0 <= dim <= MAX_TRANSFER for dim in shape):
+            raise ValueError("Invalid streamed cache tensor shape")
+        dtype = DTYPES[name]
+        size = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        total += size
+        if total > MAX_TRANSFER:
+            raise ValueError("Streamed KV message exceeds the transfer limit")
+        dimensions.append((dtype, shape, size))
+    return [
+        torch.frombuffer(_read_exact(sock, size), dtype=dtype).reshape(shape)
+        if size else torch.empty(shape, dtype=dtype)
+        for dtype, shape, size in dimensions
+    ]
+
+
+def recv_stream_message(sock):
+    if _read_exact(sock, len(STREAM_MAGIC)) != STREAM_MAGIC:
+        raise ValueError("Incompatible streamed KV protocol. Use the same pd-mega version on both nodes.")
+    (length,) = struct.unpack("<I", _read_exact(sock, 4))
+    if not 0 < length <= MAX_HEADER:
+        raise ValueError("Invalid streamed message header length")
+    header = json.loads(_read_exact(sock, length))
+    if not isinstance(header, dict):
+        raise ValueError("Invalid streamed message header")
+    specs = header.pop("tensors", [])
+    encoded_layers = header.pop("layers", None)
+    tensors = _recv_tensors(sock, specs)
+    if encoded_layers is None:
+        return header, None
+    if not isinstance(encoded_layers, list):
+        raise ValueError("Invalid streamed layers")
+    layers = [_decode(state, tensors) for state in encoded_layers]
+    if not all(isinstance(layer, dict) for layer in layers):
+        raise ValueError("Invalid streamed cache layer")
+    return header, layers

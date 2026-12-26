@@ -74,6 +74,7 @@ class DecodeBenchmark:
         )
         active = self.backends[name]
         before = {}
+        shared_before = None
         generation_options = {"min_new_tokens": steps} if fixed_steps else {}
         with ExitStack() as stack:
             for backend in BACKENDS:
@@ -81,6 +82,9 @@ class DecodeBenchmark:
                     wrapper = self.wrappers[backend]
                     before[backend] = wrapper.calls
                     wrapper.layers.clear()
+                    if backend == "megakernel" and hasattr(wrapper, "shared_calls"):
+                        shared_before = wrapper.shared_calls
+                        wrapper.shared_layers.clear()
                     if backend == "attn":
                         compressor_before = wrapper.compressor_calls
                         wrapper.compressor_layers.clear()
@@ -112,6 +116,18 @@ class DecodeBenchmark:
                     metrics["compressor_modules"] = len(wrapper.compressor_layers)
             metrics[f"{backend}_calls"] = calls
             metrics[f"{backend}_layers"] = layers
+        if shared_before is not None:
+            wrapper = self.wrappers["megakernel"]
+            shared_calls = wrapper.shared_calls - shared_before
+            shared_layers = len(wrapper.shared_layers)
+            expected = self.num_layers
+            if shared_layers != expected or shared_calls != expected * len(tokens):
+                raise RuntimeError(
+                    f"megakernel shared expert: unexpected coverage "
+                    f"({shared_calls} calls, {shared_layers} modules)"
+                )
+            metrics["megakernel_shared_calls"] = shared_calls
+            metrics["megakernel_shared_layers"] = shared_layers
         logits = result.logits[0].float().cpu() if capture_logits else None
         return metrics, logits
 

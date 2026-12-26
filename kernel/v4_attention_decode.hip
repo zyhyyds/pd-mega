@@ -115,7 +115,12 @@ __global__ void attention_decode_kernel(
     const uint16_t* __restrict__ out_cos,  // [32] bf16, may be null
     const uint16_t* __restrict__ out_sin,  // [32] bf16, may be null
     int conjugate_rope,
-    int heads, int seq_len, float scale) {
+    int heads, int seq_len, float scale,
+    const uint16_t* __restrict__ k2,
+    const uint16_t* __restrict__ v2,
+    const void* __restrict__ mask2,
+    int mask2_is_f32,
+    int seq_len2) {
     const int head = blockIdx.x * (blockDim.x / ATTN_WAVE_SIZE)
                    + threadIdx.x / ATTN_WAVE_SIZE;
     const int lane = threadIdx.x % ATTN_WAVE_SIZE;
@@ -134,44 +139,52 @@ __global__ void attention_decode_kernel(
 
     float running_max = -1.0e30f;
     float running_sum = 0.0f;
-    const bool same_kv = (k == v);
+    for (int segment = 0; segment < 2; ++segment) {
+        const uint16_t* kseg = segment == 0 ? k : k2;
+        const uint16_t* vseg = segment == 0 ? v : v2;
+        const void* mseg = segment == 0 ? mask : mask2;
+        const int mseg_f32 = segment == 0 ? mask_is_f32 : mask2_is_f32;
+        const int len = segment == 0 ? seq_len : seq_len2;
+        if (kseg == nullptr || len <= 0) continue;
+        const bool same_kv = (kseg == vseg);
 
-    for (int t = 0; t < seq_len; ++t) {
-        const float mask_value = attn_load_mask(mask, t, mask_is_f32);
-        if (mask_value <= -1.0e30f) continue;
+        for (int t = 0; t < len; ++t) {
+            const float mask_value = attn_load_mask(mseg, t, mseg_f32);
+            if (mask_value <= -1.0e30f) continue;
 
-        const uint16_t* krow = k + static_cast<size_t>(t) * ATTN_HEAD_DIM + lane_off;
-        const uint16_t* vrow = v + static_cast<size_t>(t) * ATTN_HEAD_DIM + lane_off;
-        float kf[ATTN_VEC];
-        float dot = 0.0f;
+            const uint16_t* krow = kseg + static_cast<size_t>(t) * ATTN_HEAD_DIM + lane_off;
+            const uint16_t* vrow = vseg + static_cast<size_t>(t) * ATTN_HEAD_DIM + lane_off;
+            float kf[ATTN_VEC];
+            float dot = 0.0f;
 #pragma unroll
-        for (int j = 0; j < ATTN_VEC; ++j) {
-            kf[j] = attn_bf16_to_f32(krow[j]);
-            dot += qv[j] * kf[j];
-        }
-        dot = attn_wave_reduce_sum(dot);
-        // Match eager dtype boundaries: bf16 matmul output, bf16 scaling,
-        // bf16 mask addition before promotion to f32 for the sink softmax.
-        const float dot_bf = attn_bf16_to_f32(attn_f32_to_bf16(dot));
-        const float scaled = attn_bf16_to_f32(attn_f32_to_bf16(dot_bf * scale));
-        float score;
-        if (mask == nullptr || mask_is_f32) {
-            score = scaled + mask_value;
-        } else {
-            const float mask_bf = attn_bf16_to_f32(attn_f32_to_bf16(mask_value));
-            score = attn_bf16_to_f32(attn_f32_to_bf16(scaled + mask_bf));
-        }
+            for (int j = 0; j < ATTN_VEC; ++j) {
+                kf[j] = attn_bf16_to_f32(krow[j]);
+                dot += qv[j] * kf[j];
+            }
+            dot = attn_wave_reduce_sum(dot);
+            // Match eager dtype boundaries: bf16 matmul output, bf16 scaling,
+            // bf16 mask addition before promotion to f32 for the sink softmax.
+            const float dot_bf = attn_bf16_to_f32(attn_f32_to_bf16(dot));
+            const float scaled = attn_bf16_to_f32(attn_f32_to_bf16(dot_bf * scale));
+            float score;
+            if (mseg == nullptr || mseg_f32) {
+                score = scaled + mask_value;
+            } else {
+                const float mask_bf = attn_bf16_to_f32(attn_f32_to_bf16(mask_value));
+                score = attn_bf16_to_f32(attn_f32_to_bf16(scaled + mask_bf));
+            }
 
-        const float new_max = fmaxf(running_max, score);
-        const float old_scale = __expf(running_max - new_max);
-        const float new_weight = __expf(score - new_max);
-        running_sum = running_sum * old_scale + new_weight;
+            const float new_max = fmaxf(running_max, score);
+            const float old_scale = __expf(running_max - new_max);
+            const float new_weight = __expf(score - new_max);
+            running_sum = running_sum * old_scale + new_weight;
 #pragma unroll
-        for (int j = 0; j < ATTN_VEC; ++j) {
-            const float vv = same_kv ? kf[j] : attn_bf16_to_f32(vrow[j]);
-            acc[j] = acc[j] * old_scale + new_weight * vv;
+            for (int j = 0; j < ATTN_VEC; ++j) {
+                const float vv = same_kv ? kf[j] : attn_bf16_to_f32(vrow[j]);
+                acc[j] = acc[j] * old_scale + new_weight * vv;
+            }
+            running_max = new_max;
         }
-        running_max = new_max;
     }
 
     if (sinks != nullptr) {
