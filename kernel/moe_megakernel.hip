@@ -5,6 +5,8 @@
 constexpr int WAVE_SIZE = 64;
 constexpr int DECODE_BLOCK_SIZE = 256;
 constexpr int MAX_HIDDEN_SIZE = 4096;
+constexpr int SHARED_BLOCK_SIZE = 1024;
+constexpr int SHARED_WAVES = SHARED_BLOCK_SIZE / WAVE_SIZE;  // 16
 
 __device__ __forceinline__ float bf16_to_float(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
@@ -66,8 +68,11 @@ __global__ void moe_megakernel(
     uint16_t* output, float* act, float* routed,
     int8_t* xq, int8_t* actq, float* scales,
     unsigned* arrivals, unsigned* generation,
-    int expert_count, int routes, int hidden, int intermediate, float limit) {
+    int expert_count, int routes, int hidden, int intermediate, float limit,
+    int phase_base) {
     __shared__ float s_max[8];
+    __shared__ float s_xscale;
+    __shared__ __align__(16) int8_t sxq[MAX_HIDDEN_SIZE];
     const int tid = threadIdx.x;
     const int lane = tid % WAVE_SIZE;
     const int wave_in_block = tid / WAVE_SIZE;
@@ -76,7 +81,9 @@ __global__ void moe_megakernel(
     const int waves = gridDim.x * nwaves_block;
 
     // Phase 0: per-token symmetric INT8 quantization of the hidden input.
-    if (blockIdx.x == 0) {
+    // Each block quantizes the row into its own shared memory, avoiding a grid
+    // barrier and global xq traffic before GEMM1.
+    {
         float mx = 0.0f;
         for (int k = tid; k < hidden; k += blockDim.x) {
             mx = fmaxf(mx, fabsf(bf16_to_float(input[k])));
@@ -87,18 +94,19 @@ __global__ void moe_megakernel(
         if (tid == 0) {
             float maximum = 0.0f;
             for (int w = 0; w < nwaves_block; ++w) maximum = fmaxf(maximum, s_max[w]);
-            scales[0] = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+            s_xscale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+            if (blockIdx.x == 0) scales[0] = s_xscale;
         }
         __syncthreads();
-        const float x_scale = scales[0];
+        const float x_scale = s_xscale;
         for (int k = tid; k < hidden; k += blockDim.x) {
-            xq[k] = quantize_int8(bf16_to_float(input[k]) / x_scale);
+            sxq[k] = quantize_int8(bf16_to_float(input[k]) / x_scale);
         }
+        __syncthreads();
     }
-    decode_grid_barrier(arrivals, generation, 1);
 
-    // Phase 1: GEMM1 + SwiGLU using INT8 dot4.
-    const int* xq4 = reinterpret_cast<const int*>(xq);
+    // Phase 1: GEMM1 + SwiGLU using INT8 dot4 with 8x prefetched loads.
+    const int* xq4 = reinterpret_cast<const int*>(sxq);
     for (int i = wave; i < routes * intermediate; i += waves) {
         const int route = i / intermediate;
         const int column = i % intermediate;
@@ -113,7 +121,24 @@ __global__ void moe_megakernel(
         const int* up4 = reinterpret_cast<const int*>(gate_up + up_row * hidden);
         int gate_acc = 0;
         int up_acc = 0;
-        for (int k4 = lane; k4 < hidden / 4; k4 += WAVE_SIZE) {
+        const int n4 = hidden / 4;
+        int k4 = lane;
+        for (; k4 + 7 * WAVE_SIZE < n4; k4 += 8 * WAVE_SIZE) {
+            int xv[8], gv[8], uv[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int kk = k4 + u * WAVE_SIZE;
+                xv[u] = xq4[kk];
+                gv[u] = gate4[kk];
+                uv[u] = up4[kk];
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                gate_acc = __builtin_amdgcn_sdot4(gv[u], xv[u], gate_acc, 0);
+                up_acc = __builtin_amdgcn_sdot4(uv[u], xv[u], up_acc, 0);
+            }
+        }
+        for (; k4 < n4; k4 += WAVE_SIZE) {
             const int xv = xq4[k4];
             gate_acc = __builtin_amdgcn_sdot4(gate4[k4], xv, gate_acc, 0);
             up_acc = __builtin_amdgcn_sdot4(up4[k4], xv, up_acc, 0);
@@ -121,7 +146,7 @@ __global__ void moe_megakernel(
         gate_acc = sum_wave_int(gate_acc);
         up_acc = sum_wave_int(up_acc);
         if (lane == 0) {
-            const float x_scale = scales[0];
+            const float x_scale = s_xscale;
             float gate = static_cast<float>(gate_acc) * gate_up_scale[gate_row] * x_scale;
             float up = static_cast<float>(up_acc) * gate_up_scale[up_row] * x_scale;
             gate = fminf(gate, limit);
@@ -129,7 +154,7 @@ __global__ void moe_megakernel(
             act[i] = gate / (1.0f + expf(-gate)) * up;
         }
     }
-    decode_grid_barrier(arrivals, generation, 2);
+    decode_grid_barrier(arrivals, generation, static_cast<unsigned>(phase_base + 1));
 
     // Phase 1.5: per-route symmetric INT8 quantization of SwiGLU activations.
     for (int route = blockIdx.x; route < routes; route += gridDim.x) {
@@ -152,9 +177,9 @@ __global__ void moe_megakernel(
         }
         __syncthreads();
     }
-    decode_grid_barrier(arrivals, generation, 3);
+    decode_grid_barrier(arrivals, generation, static_cast<unsigned>(phase_base + 2));
 
-    // Phase 2: GEMM2 using INT8 dot4.
+    // Phase 2: GEMM2 using INT8 dot4 with 8x prefetched loads.
     for (int i = wave; i < routes * hidden; i += waves) {
         const int route = i / hidden;
         const int column = i % hidden;
@@ -168,7 +193,22 @@ __global__ void moe_megakernel(
         const int* act4 = reinterpret_cast<const int*>(
             actq + static_cast<size_t>(route) * intermediate);
         int acc = 0;
-        for (int k4 = lane; k4 < intermediate / 4; k4 += WAVE_SIZE) {
+        const int n4 = intermediate / 4;
+        int k4 = lane;
+        for (; k4 + 7 * WAVE_SIZE < n4; k4 += 8 * WAVE_SIZE) {
+            int wv[8], av[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int kk = k4 + u * WAVE_SIZE;
+                wv[u] = weight4[kk];
+                av[u] = act4[kk];
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                acc = __builtin_amdgcn_sdot4(wv[u], av[u], acc, 0);
+            }
+        }
+        for (; k4 < n4; k4 += WAVE_SIZE) {
             acc = __builtin_amdgcn_sdot4(weight4[k4], act4[k4], acc, 0);
         }
         acc = sum_wave_int(acc);
@@ -176,7 +216,7 @@ __global__ void moe_megakernel(
             routed[i] = static_cast<float>(acc) * down_scale[row] * scales[1 + route];
         }
     }
-    decode_grid_barrier(arrivals, generation, 4);
+    decode_grid_barrier(arrivals, generation, static_cast<unsigned>(phase_base + 3));
 
     // Phase 3: route-weighted combine to bf16 output.
     const int thread = blockIdx.x * blockDim.x + tid;
@@ -195,22 +235,24 @@ __global__ void moe_megakernel(
 // Dedicated shared-expert T=1 path: two bandwidth-bound kernels without grid
 // barriers. Each block redundantly quantizes the single input row into shared
 // memory, so no inter-block phase synchronization is needed.
-// grid = ceil(intermediate / 4), block = 256 (one wave per output column).
-__global__ void shared_expert_gemm1_kernel(
+// block = 1024 (16 waves, one wave per output column/row); larger blocks
+// amortize the redundant input quantization, and 8x prefetched dot4 loads
+// raise memory-level parallelism.
+__global__ void __launch_bounds__(SHARED_BLOCK_SIZE) shared_expert_gemm1_kernel(
     const uint16_t* __restrict__ input,        // [hidden] bf16
     const int8_t* __restrict__ gate_up,        // [2*intermediate, hidden] int8
     const float* __restrict__ gate_up_scale,   // [2*intermediate] f32
     float* __restrict__ act,                   // [intermediate] f32
     int hidden, int intermediate, float limit) {
     __shared__ __align__(16) int8_t sxq[MAX_HIDDEN_SIZE];
-    __shared__ float s_max[4];
+    __shared__ float s_max[SHARED_WAVES];
     __shared__ float s_scale;
     const int tid = threadIdx.x;
     const int lane = tid % WAVE_SIZE;
     const int wave = tid / WAVE_SIZE;
 
     float mx = 0.0f;
-    for (int k = tid; k < hidden; k += blockDim.x) {
+    for (int k = tid; k < hidden; k += SHARED_BLOCK_SIZE) {
         mx = fmaxf(mx, fabsf(bf16_to_float(input[k])));
     }
     mx = max_wave(mx);
@@ -219,17 +261,17 @@ __global__ void shared_expert_gemm1_kernel(
     if (tid == 0) {
         float maximum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) maximum = fmaxf(maximum, s_max[w]);
+        for (int w = 0; w < SHARED_WAVES; ++w) maximum = fmaxf(maximum, s_max[w]);
         s_scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
     }
     __syncthreads();
     const float x_scale = s_scale;
-    for (int k = tid; k < hidden; k += blockDim.x) {
+    for (int k = tid; k < hidden; k += SHARED_BLOCK_SIZE) {
         sxq[k] = quantize_int8(bf16_to_float(input[k]) / x_scale);
     }
     __syncthreads();
 
-    const int col = static_cast<int>(blockIdx.x) * (blockDim.x / WAVE_SIZE) + wave;
+    const int col = static_cast<int>(blockIdx.x) * SHARED_WAVES + wave;
     if (col >= intermediate) return;
     const int* sxq4 = reinterpret_cast<const int*>(sxq);
     const size_t gate_row = static_cast<size_t>(col);
@@ -238,7 +280,24 @@ __global__ void shared_expert_gemm1_kernel(
     const int* up4 = reinterpret_cast<const int*>(gate_up + up_row * hidden);
     int gate_acc = 0;
     int up_acc = 0;
-    for (int k4 = lane; k4 < hidden / 4; k4 += WAVE_SIZE) {
+    const int n4 = hidden / 4;
+    int k4 = lane;
+    for (; k4 + 7 * WAVE_SIZE < n4; k4 += 8 * WAVE_SIZE) {
+        int xv[8], gv[8], uv[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int kk = k4 + u * WAVE_SIZE;
+            xv[u] = sxq4[kk];
+            gv[u] = gate4[kk];
+            uv[u] = up4[kk];
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            gate_acc = __builtin_amdgcn_sdot4(gv[u], xv[u], gate_acc, 0);
+            up_acc = __builtin_amdgcn_sdot4(uv[u], xv[u], up_acc, 0);
+        }
+    }
+    for (; k4 < n4; k4 += WAVE_SIZE) {
         const int xv = sxq4[k4];
         gate_acc = __builtin_amdgcn_sdot4(gate4[k4], xv, gate_acc, 0);
         up_acc = __builtin_amdgcn_sdot4(up4[k4], xv, up_acc, 0);
@@ -254,22 +313,23 @@ __global__ void shared_expert_gemm1_kernel(
     }
 }
 
-// grid = ceil(hidden / 4), block = 256 (one wave per output row).
-__global__ void shared_expert_gemm2_kernel(
+// grid = ceil(hidden / SHARED_WAVES), block = 1024 (one wave per output row).
+__global__ void __launch_bounds__(SHARED_BLOCK_SIZE) shared_expert_gemm2_kernel(
     const float* __restrict__ act,             // [intermediate] f32
     const int8_t* __restrict__ down,           // [hidden, intermediate] int8
     const float* __restrict__ down_scale,      // [hidden] f32
     uint16_t* __restrict__ output,             // [hidden] bf16
-    int hidden, int intermediate) {
+    int hidden, int intermediate,
+    const uint16_t* __restrict__ residual) {   // optional [hidden] bf16 to add in place
     __shared__ __align__(16) int8_t saq[4096];
-    __shared__ float s_max[4];
+    __shared__ float s_max[SHARED_WAVES];
     __shared__ float s_scale;
     const int tid = threadIdx.x;
     const int lane = tid % WAVE_SIZE;
     const int wave = tid / WAVE_SIZE;
 
     float mx = 0.0f;
-    for (int k = tid; k < intermediate; k += blockDim.x) {
+    for (int k = tid; k < intermediate; k += SHARED_BLOCK_SIZE) {
         mx = fmaxf(mx, fabsf(act[k]));
     }
     mx = max_wave(mx);
@@ -278,29 +338,51 @@ __global__ void shared_expert_gemm2_kernel(
     if (tid == 0) {
         float maximum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) maximum = fmaxf(maximum, s_max[w]);
+        for (int w = 0; w < SHARED_WAVES; ++w) maximum = fmaxf(maximum, s_max[w]);
         s_scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
     }
     __syncthreads();
     const float a_scale = s_scale;
-    for (int k = tid; k < intermediate; k += blockDim.x) {
+    for (int k = tid; k < intermediate; k += SHARED_BLOCK_SIZE) {
         saq[k] = quantize_int8(act[k] / a_scale);
     }
     __syncthreads();
 
-    const int row = static_cast<int>(blockIdx.x) * (blockDim.x / WAVE_SIZE) + wave;
+    const int row = static_cast<int>(blockIdx.x) * SHARED_WAVES + wave;
     if (row >= hidden) return;
     const int* aq4 = reinterpret_cast<const int*>(saq);
     const int* weight4 = reinterpret_cast<const int*>(
         down + static_cast<size_t>(row) * intermediate);
     int acc = 0;
-    for (int k4 = lane; k4 < intermediate / 4; k4 += WAVE_SIZE) {
+    const int n4 = intermediate / 4;
+    int k4 = lane;
+    for (; k4 + 7 * WAVE_SIZE < n4; k4 += 8 * WAVE_SIZE) {
+        int wv[8], av[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int kk = k4 + u * WAVE_SIZE;
+            wv[u] = weight4[kk];
+            av[u] = aq4[kk];
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            acc = __builtin_amdgcn_sdot4(wv[u], av[u], acc, 0);
+        }
+    }
+    for (; k4 < n4; k4 += WAVE_SIZE) {
         acc = __builtin_amdgcn_sdot4(weight4[k4], aq4[k4], acc, 0);
     }
     acc = sum_wave_int(acc);
     if (lane == 0) {
         const float value = static_cast<float>(acc) * down_scale[row] * a_scale;
-        const auto bf16 = __float2bfloat16(value);
+        float out_value = value;
+        if (residual != nullptr) {
+            const auto shared_bf16 = __float2bfloat16(value);
+            uint16_t shared_bits;
+            __builtin_memcpy(&shared_bits, &shared_bf16, sizeof(uint16_t));
+            out_value = bf16_to_float(shared_bits) + bf16_to_float(residual[row]);
+        }
+        const auto bf16 = __float2bfloat16(out_value);
         __builtin_memcpy(output + row, &bf16, sizeof(uint16_t));
     }
 }

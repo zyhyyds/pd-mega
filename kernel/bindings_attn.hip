@@ -259,12 +259,12 @@ torch::Tensor gemv_bf16(
     auto y = out_in.has_value() ? *out_in : torch::empty({rows}, weight.options());
     const c10::DeviceGuard guard(weight.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    const int grid = static_cast<int>((rows + GEMV_WAVES_PER_BLOCK - 1) / GEMV_WAVES_PER_BLOCK);
-    hipLaunchKernelGGL(bf16_gemv_kernel, dim3(grid), dim3(GEMV_BLOCK_SIZE), 0, stream,
+    launch_bf16_gemv(
         reinterpret_cast<const uint16_t*>(weight.data_ptr()),
         reinterpret_cast<const uint16_t*>(x.data_ptr()),
         reinterpret_cast<uint16_t*>(y.data_ptr()),
-        static_cast<int>(rows), static_cast<int>(cols), static_cast<int>(rows_per_group));
+        static_cast<int>(rows), static_cast<int>(cols), static_cast<int>(rows_per_group),
+        stream);
     check_attn_hip(hipGetLastError());
     return y;
 }

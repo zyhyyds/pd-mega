@@ -134,6 +134,73 @@ class AttentionDecode:
         setattr(module, attr, weight)
         return weight
 
+    @staticmethod
+    def _sliding_state(cache_layer, device):
+        if cache_layer is None:
+            return None
+        if not getattr(cache_layer, "is_initialized", False):
+            return None
+        if getattr(cache_layer, "record_past", False):
+            return None
+        window = getattr(cache_layer, "sliding_window", None)
+        if not isinstance(window, int) or window <= 1:
+            return None
+        keys = getattr(cache_layer, "keys", None)
+        if (
+            keys is None
+            or keys.dim() != 4
+            or keys.shape[0] != 1
+            or keys.shape[1] != 1
+            or keys.shape[3] != 512
+            or keys.dtype != torch.bfloat16
+            or keys.device != device
+        ):
+            return None
+        state = cache_layer.__dict__.get("_fused_sliding_state")
+        if (
+            state is None
+            or state["last_keys"] is not keys
+            or state["window"] != window
+            or state["buf"].device != device
+        ):
+            keep_len = min(int(keys.shape[2]), window - 1)
+            cap = 2 * window
+            buf = torch.empty((1, 1, cap, 512), dtype=torch.bfloat16, device=device)
+            if keep_len > 0:
+                src = keys if keys.shape[2] == keep_len else keys[:, :, -keep_len:, :]
+                buf[:, :, :keep_len, :].copy_(src)
+            state = {
+                "buf": buf,
+                "pos": keep_len,
+                "last_keys": keys,
+                "window": window,
+                "cap": cap,
+            }
+            cache_layer._fused_sliding_state = state
+        pos = state["pos"]
+        if pos + 1 > state["cap"]:
+            keep_len = window - 1
+            buf = state["buf"]
+            buf[:, :, :keep_len, :].copy_(buf[:, :, pos - keep_len:pos, :])
+            pos = keep_len
+            state["pos"] = pos
+        return state, pos
+
+    @staticmethod
+    def _sliding_commit(cache_layer, state, pos):
+        buf = state["buf"]
+        new_pos = pos + 1
+        state["pos"] = new_pos
+        cache_layer.cumulative_length += 1
+        window = state["window"]
+        length = min(int(cache_layer.cumulative_length), window)
+        full = buf[:, :, new_pos - length:new_pos, :]
+        keep = full[:, :, -(window - 1):, :]
+        cache_layer.keys = keep
+        cache_layer.values = keep
+        state["last_keys"] = keep
+        return full
+
     def _decode_forward(self, module, hidden_states, position_embeddings, position_ids,
                         attention_mask, past_key_values=None, **kwargs):
         if (
@@ -203,11 +270,29 @@ class AttentionDecode:
             qb_weight, q_residual, qb_weight.shape[0], 1024, 0, bufs[4]
         )
         kv_weight = self._cached_f32(module, "_fused_kv_norm_weight", module.kv_norm.weight)
-        q, kv_new = self.extension.qkv_norm_rope(
-            q_raw, kv_out, kv_weight, cos, sin, module.num_heads, q_eps,
-            bufs[5], bufs[6],
-        )
-        kv = past_key_values.update(kv_new, kv_new, module.layer_idx)[0]
+        cache_layer = None
+        if past_key_values is not None and hasattr(past_key_values, "layers"):
+            try:
+                cache_layer = past_key_values.layers[module.layer_idx]
+            except (IndexError, TypeError, AttributeError):
+                cache_layer = None
+        fast = None
+        if cache_layer is not None and not getattr(past_key_values, "offloading", False):
+            fast = self._sliding_state(cache_layer, hidden_states.device)
+        if fast is not None:
+            state, pos = fast
+            dest = state["buf"][:, :, pos:pos + 1, :]
+            q, _ = self.extension.qkv_norm_rope(
+                q_raw, kv_out, kv_weight, cos, sin, module.num_heads, q_eps,
+                bufs[5], dest,
+            )
+            kv = self._sliding_commit(cache_layer, state, pos)
+        else:
+            q, kv_new = self.extension.qkv_norm_rope(
+                q_raw, kv_out, kv_weight, cos, sin, module.num_heads, q_eps,
+                bufs[5], bufs[6],
+            )
+            kv = past_key_values.update(kv_new, kv_new, module.layer_idx)[0]
         sliding_len = kv.shape[2]
         compressed_kv = None
         compressed_len = 0

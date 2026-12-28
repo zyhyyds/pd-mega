@@ -42,7 +42,7 @@ static void moe_decode(
     const torch::Tensor& act, const torch::Tensor& routed,
     const torch::Tensor& xq, const torch::Tensor& actq,
     const torch::Tensor& scales, const torch::Tensor& counters,
-    int blocks, double limit) {
+    int blocks, double limit, int64_t phase_base = -1) {
     TORCH_CHECK(input.is_cuda() && input.dim() == 2 && input.size(0) == 1,
         "Megakernel requires one decode token on a DCU");
     const auto hidden = input.size(1);
@@ -85,7 +85,10 @@ static void moe_decode(
     const c10::DeviceGuard guard(input.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
     auto* state = reinterpret_cast<unsigned*>(counters.data_ptr<int>());
-    check_hip(hipMemsetAsync(state, 0, 2 * sizeof(unsigned), stream));
+    const int phase = phase_base >= 0 ? static_cast<int>(phase_base & 0x3fffffff) : 0;
+    if (phase_base < 0) {
+        check_hip(hipMemsetAsync(state, 0, 2 * sizeof(unsigned), stream));
+    }
     hipLaunchKernelGGL(moe_megakernel, dim3(blocks), dim3(DECODE_BLOCK_SIZE), 0, stream,
         reinterpret_cast<const uint16_t*>(input.data_ptr()), experts.data_ptr<int>(),
         route_weights.data_ptr<float>(),
@@ -97,7 +100,8 @@ static void moe_decode(
         routed.data_ptr<float>(), reinterpret_cast<int8_t*>(xq.data_ptr()),
         reinterpret_cast<int8_t*>(actq.data_ptr()), scales.data_ptr<float>(),
         state, state + 1, static_cast<int>(expert_count), static_cast<int>(routes),
-        static_cast<int>(hidden), static_cast<int>(intermediate), static_cast<float>(limit));
+        static_cast<int>(hidden), static_cast<int>(intermediate), static_cast<float>(limit),
+        phase);
     check_hip(hipGetLastError());
 }
 
@@ -121,12 +125,11 @@ static torch::Tensor router_gemv(
         : torch::empty({1, rows}, weight.options());
     const c10::DeviceGuard guard(weight.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    const int grid = static_cast<int>((rows + GEMV_WAVES_PER_BLOCK - 1) / GEMV_WAVES_PER_BLOCK);
-    hipLaunchKernelGGL(bf16_gemv_kernel, dim3(grid), dim3(GEMV_BLOCK_SIZE), 0, stream,
+    launch_bf16_gemv(
         reinterpret_cast<const uint16_t*>(weight.data_ptr()),
         reinterpret_cast<const uint16_t*>(x.data_ptr()),
         reinterpret_cast<uint16_t*>(out.data_ptr()),
-        static_cast<int>(rows), static_cast<int>(cols), 0);
+        static_cast<int>(rows), static_cast<int>(cols), 0, stream);
     check_hip(hipGetLastError());
     return out;
 }
@@ -174,7 +177,8 @@ static void shared_expert_decode(
     const torch::Tensor& input, const torch::Tensor& gate_up,
     const torch::Tensor& gate_up_scale, const torch::Tensor& down,
     const torch::Tensor& down_scale, const torch::Tensor& act,
-    const torch::Tensor& output, double limit) {
+    const torch::Tensor& output, double limit,
+    const std::optional<torch::Tensor>& residual_in = std::nullopt) {
     TORCH_CHECK(input.is_cuda() && input.dim() == 2 && input.size(0) == 1,
         "Shared expert kernel requires one decode token on a DCU");
     const auto hidden = input.size(1);
@@ -199,23 +203,30 @@ static void shared_expert_decode(
     check_tensor(down_scale, input, torch::kFloat32, "down scales");
     check_tensor(act, input, torch::kFloat32, "act workspace");
     check_tensor(output, input, torch::kBFloat16, "output");
+    const uint16_t* residual_ptr = nullptr;
+    if (residual_in.has_value()) {
+        check_tensor(*residual_in, input, torch::kBFloat16, "residual");
+        TORCH_CHECK(residual_in->numel() == hidden, "residual shape mismatch");
+        residual_ptr = reinterpret_cast<const uint16_t*>(residual_in->data_ptr());
+    }
 
     const c10::DeviceGuard guard(input.device());
     const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
     hipLaunchKernelGGL(shared_expert_gemm1_kernel,
-        dim3((intermediate + 3) / 4), dim3(DECODE_BLOCK_SIZE), 0, stream,
+        dim3((intermediate + SHARED_WAVES - 1) / SHARED_WAVES), dim3(SHARED_BLOCK_SIZE), 0, stream,
         reinterpret_cast<const uint16_t*>(input.data_ptr()),
         reinterpret_cast<const int8_t*>(gate_up.data_ptr()),
         gate_up_scale.data_ptr<float>(), act.data_ptr<float>(),
         static_cast<int>(hidden), static_cast<int>(intermediate),
         static_cast<float>(limit));
     hipLaunchKernelGGL(shared_expert_gemm2_kernel,
-        dim3((hidden + 3) / 4), dim3(DECODE_BLOCK_SIZE), 0, stream,
+        dim3((hidden + SHARED_WAVES - 1) / SHARED_WAVES), dim3(SHARED_BLOCK_SIZE), 0, stream,
         act.data_ptr<float>(),
         reinterpret_cast<const int8_t*>(down.data_ptr()),
         down_scale.data_ptr<float>(),
         reinterpret_cast<uint16_t*>(output.data_ptr()),
-        static_cast<int>(hidden), static_cast<int>(intermediate));
+        static_cast<int>(hidden), static_cast<int>(intermediate),
+        residual_ptr);
     check_hip(hipGetLastError());
 }
 
@@ -223,7 +234,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     module.def("decode_grid_size", &decode_grid_size);
     module.def("decode_grid_limit", &decode_grid_limit);
     module.def("moe_decode", &moe_decode);
-    module.def("shared_expert_decode", &shared_expert_decode);
+    module.def("shared_expert_decode", &shared_expert_decode,
+        pybind11::arg("input"), pybind11::arg("gate_up"), pybind11::arg("gate_up_scale"),
+        pybind11::arg("down"), pybind11::arg("down_scale"), pybind11::arg("act"),
+        pybind11::arg("output"), pybind11::arg("limit"),
+        pybind11::arg("residual") = pybind11::none());
     module.def("router_gemv", &router_gemv,
         pybind11::arg("weight"), pybind11::arg("x"),
         pybind11::arg("out") = pybind11::none());
